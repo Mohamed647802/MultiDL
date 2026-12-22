@@ -475,13 +475,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pendingSaveRequest.value = null
 
         viewModelScope.launch {
-            container.preferences.rememberLastUsedFolder(req.preselectedFolderUri, req.preselectedFolderLabel)
-            if (makeAutomatic) {
-                container.preferences.setDefaultSaveFolder(
-                    uri = req.preselectedFolderUri,
-                    label = req.preselectedFolderLabel,
-                    setAutoMode = true
-                )
+            runCatching {
+                container.preferences.rememberLastUsedFolder(req.preselectedFolderUri, req.preselectedFolderLabel)
+                if (makeAutomatic) {
+                    container.preferences.setDefaultSaveFolder(
+                        uri = req.preselectedFolderUri,
+                        label = req.preselectedFolderLabel,
+                        setAutoMode = true
+                    )
+                }
             }
             val finalized = req.tasksToEnqueue.map {
                 it.copy(

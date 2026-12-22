@@ -1,8 +1,8 @@
-# حمّل الكل — MultiDL (`v1.0.8`) — Comprehensive Project Handoff
+# حمّل الكل — MultiDL (`v1.0.9`) — Comprehensive Project Handoff
 
 > **Last Updated:** 2026-12-22  
-> **Latest Version:** `v1.0.8` (`versionCode = 8`, `versionName = "1.0.8"`)  
-> **Current Status:** **ULTRA-FAST NATIVE EXTRACTOR + SLIM R8 BUILD COMPLETE, VERIFIED, UPLOADED TO DRIVE & PUSHED TO GITHUB ✅ — Awaiting user on-device testing feedback on `v1.0.8`**
+> **Latest Version:** `v1.0.9` (`versionCode = 9`, `versionName = "1.0.9"`)  
+> **Current Status:** **DOWNLOAD CRASH FIX (R8 `commons-compress` + Android 14/15 FGS + Throwable Catch) BUILT, VERIFIED, UPLOADED TO DRIVE & PUSHED TO GITHUB ✅ — Awaiting user on-device testing feedback on `v1.0.9`**
 
 ---
 
@@ -11,8 +11,8 @@
 ### Local VM Workspace
 - **Project Root:** `/home/antigravity/MultiDL`
 - **Latest Slim APKs (local):**
-  - `/home/antigravity/MultiDL/MultiDL-v1.0.8-arm64-v8a.apk` (**59 MB** — modern 64-bit Android phones)
-  - `/home/antigravity/MultiDL/MultiDL-v1.0.8-armeabi-v7a.apk` (**52 MB** — older 32-bit Android phones)
+  - `/home/antigravity/MultiDL/MultiDL-v1.0.9-arm64-v8a.apk` (**59 MB** — modern 64-bit Android phones)
+  - `/home/antigravity/MultiDL/MultiDL-v1.0.9-armeabi-v7a.apk` (**52 MB** — older 32-bit Android phones)
 - **Android SDK:** `/opt/android-sdk` (platforms 34/35/36, build-tools 33.0.2/34.0.0/35.0.0)
 - **Toolchain:** OpenJDK 21, Gradle 8.8, AGP 8.5.2, Kotlin 2.0.21, Jetpack Compose BOM `2024.10.01`
 
@@ -25,16 +25,17 @@
   - `v1.0.6`: `https://github.com/Mohamed647802/MultiDL/releases/tag/v1.0.6`
   - `v1.0.7`: `https://github.com/Mohamed647802/MultiDL/releases/tag/v1.0.7`
   - `v1.0.8`: `https://github.com/Mohamed647802/MultiDL/releases/tag/v1.0.8`
+  - `v1.0.9`: `https://github.com/Mohamed647802/MultiDL/releases/tag/v1.0.9`
 - **Known GitHub Proxy Note:** `github.com` and `api.github.com` work cleanly for `git push` and `gh release create`, but binary asset uploads to `uploads.github.com` return `HTTP 401` in this remote environment. Therefore, APK binaries are hosted in the user's private Google Drive folder and linked inside each GitHub Release description.
 
 ### Google Drive (`MultiDL` Folder)
 - **Folder Name / ID:** `MultiDL` / `1VpTfdCMJPYkXX7aQyRIayZ7mwyOVtID_`
 - **Folder URL:** `https://drive.google.com/drive/folders/1VpTfdCMJPYkXX7aQyRIayZ7mwyOVtID_`
-- **Latest APK (Recommended — 64-bit, `59 MB`):** `MultiDL-v1.0.8-arm64-v8a.apk` — ID: `1DxXXVobDic6bqmS0y7StlMXEXBi2JmbT`  
-  URL: `https://drive.google.com/file/d/1DxXXVobDic6bqmS0y7StlMXEXBi2JmbT/view?usp=drivesdk`
-- **Latest APK (Older 32-bit phones, `52 MB`):** `MultiDL-v1.0.8-armeabi-v7a.apk` — ID: `1oZ8YucAtEihOZKU4UgSb4MvTFUsO2ion`  
-  URL: `https://drive.google.com/file/d/1oZ8YucAtEihOZKU4UgSb4MvTFUsO2ion/view?usp=drivesdk`
-- **Latest Handoff (`v1.0.8`):** `HANDOFF-v1.0.8-FINAL.md` (in `MultiDL` folder)
+- **Latest APK (Recommended — 64-bit, `59 MB`):** `MultiDL-v1.0.9-arm64-v8a.apk` — ID: `16npshjNt_kAxF03I3PGHBD5C3HTE_6vL`  
+  URL: `https://drive.google.com/file/d/16npshjNt_kAxF03I3PGHBD5C3HTE_6vL/view?usp=drivesdk`
+- **Latest APK (Older 32-bit phones, `52 MB`):** `MultiDL-v1.0.9-armeabi-v7a.apk` — ID: `1j80ZT4JpVMpepWPr6roOZ8SZi7_ii4in`  
+  URL: `https://drive.google.com/file/d/1j80ZT4JpVMpepWPr6roOZ8SZi7_ii4in/view?usp=drivesdk`
+- **Latest Handoff (`v1.0.9`):** `HANDOFF-v1.0.9-FINAL.md` (in `MultiDL` folder)
 
 ---
 
@@ -116,7 +117,7 @@
 
 ---
 
-## 4. Complete Version History & Verification Log (`v1.0.0` → `v1.0.6`)
+## 4. Complete Version History & Verification Log (`v1.0.0` → `v1.0.9`)
 
 | Version | APK Filename | Drive ID | Key Changes |
 |---|---|---|---|
@@ -127,22 +128,24 @@
 | `v1.0.4` | `MultiDL-v1.0.4-universal.apk` | `18TY3EuVf8EVx8R0ZCjB6vzive-31rTDW` | Smali patch: removed hardcoded UA from TikTok/Instagram/Facebook + bundled upgrade marker |
 | `v1.0.5` | `MultiDL-v1.0.5-universal.apk` | `1R_-s-7UdJE9pdZzTK_eKxFR-_lQkjswz` | Smali patch: fixed YouTube 360p-only bug (144p–4K via default `visionos` client) + Browser Back/Refresh |
 | `v1.0.6` | `MultiDL-v1.0.6-universal.apk` (`222 MB`) | `1DvsGHfNe6BqSKWH5mLc0LdzJ-zLpt38P` | Step-by-step Android Back, 50–65% smaller real YouTube sizes (`AV1`/`VP9` HTTPS), smart keyword search + HTML/HLS extractor, 16x `aria2c` + 8x fragment speedups, multi-tab persistent browser |
-| `v1.0.7` | `MultiDL-v1.0.7-arm64-v8a.apk` (`59 MB`) & `armeabi-v7a` (`52 MB`) | `1uFNvsbgPL9KA1jFCKO38opN8-m5x2Nob` / `16SL8V8VHyGS4ITL02slZeN-DNozYbKzF` | 73.4% APK size reduction (`222 MB` → `59 MB` / `52 MB`), R8 shrinking (DEX `12.4 MB` → `1.99 MB`), ABI splits |
-| **`v1.0.8`** | **`MultiDL-v1.0.8-arm64-v8a.apk` (`59 MB`) & `armeabi-v7a` (`52 MB`)** | **`1DxXXVobDic6bqmS0y7StlMXEXBi2JmbT` / `1oZ8YucAtEihOZKU4UgSb4MvTFUsO2ion`** | **Ultra-fast sub-second link analysis across all sections: added pure-Kotlin `FastNativeExtractor.kt` (YouTube InnerTube `ANDROID_VR`/`IOS` ~74–400ms with exact sizes & zero Python overhead, YouTube InnerTube native search ~300–500ms, Direct MP4/M3U8, Reddit `.json`, Dailymotion API), background Python/FFmpeg/aria2c pre-warming on app startup (`MultiDLApp`), 5-minute in-memory analysis cache, `--extractor-args youtube:skip=hls,translated_subs`, and faster `yt-dlp` flags (`--no-write-subs`, `--socket-timeout 10`)** |
+| `v1.0.7` | `MultiDL-v1.0.7-arm64-v8a.apk` (`59 MB`) & `armeabi-v7a` (`52 MB`) | `1uFNvsbgPL9KA1jFCKO38opN8-m5x2Nob` / `16SL8V8VHyGS4ITL02slZeN-DNozYbKzF` | 73.4% APK size reduction (`222 MB` → `59 MB` / `52 MB`), R8 shrinking, ABI splits |
+| `v1.0.8` | `MultiDL-v1.0.8-arm64-v8a.apk` (`59 MB`) & `armeabi-v7a` (`52 MB`) | `1DxXXVobDic6bqmS0y7StlMXEXBi2JmbT` / `1oZ8YucAtEihOZKU4UgSb4MvTFUsO2ion` | Ultra-fast pure-Kotlin `FastNativeExtractor.kt` (YouTube InnerTube `ANDROID_VR`/`IOS` ~74–400ms, native search, Direct/Reddit/Dailymotion), background engine pre-warm, 5-min cache |
+| **`v1.0.9`** | **`MultiDL-v1.0.9-arm64-v8a.apk` (`59 MB`) & `armeabi-v7a` (`52 MB`)** | **`16npshjNt_kAxF03I3PGHBD5C3HTE_6vL` / `1j80ZT4JpVMpepWPr6roOZ8SZi7_ii4in`** | **CRITICAL CRASH FIX: Fixed instant crash on pressing Download! Root cause: R8 had stripped no-arg constructors of `org.apache.commons.compress.archivers.zip.*` (`AsiExtraField`, etc.), causing `ExtraFieldUtils.<clinit>()` to throw `ExceptionInInitializerError` when `youtubedl-android` unzipped `libpython.zip.so`, which escaped `catch (e: Exception)` in `DownloadQueueManager`. Fixed by adding `-keep class org.apache.commons.** { *; }` to `proguard-rules.pro`, catching `Throwable` in `DownloadQueueManager`, hardening `DownloadForegroundService` for Android 14/15 (`startForeground` in both `onCreate` and `onStartCommand` + safe guards), restoring `QUEUED` tasks as `PAUSED` on cold boot, and guarding `DownloadsScreen` against `NaN` progress & duplicate keys.** |
 
-### Verified `v1.0.8` Build Artifacts & Checks
-- **Gradle Build:** `gradle :app:assembleRelease --no-daemon` → `BUILD SUCCESSFUL in 3m 10s`, zero Kotlin warnings, R8 + `shrinkReleaseRes` + `lintVitalRelease` passed.
-- **`MultiDL-v1.0.8-arm64-v8a.apk`:** **`59 MB`** — SHA-256: `e8a9ff46d7b2384ce0ad581d72cd43cd9f23840b8ad5fa3bc145290f2d551589`
-- **`MultiDL-v1.0.8-armeabi-v7a.apk`:** **`52 MB`** — SHA-256: `c9051e33a7bd510c18e04f66ae1ab6bbd0af654c0c362bb3ee8b461e1e9cbb7f`
+### Verified `v1.0.9` Build Artifacts & Checks
+- **Gradle Build:** `gradle assembleRelease --no-daemon` → `BUILD SUCCESSFUL in 3m 29s`, zero Kotlin warnings, R8 + `shrinkReleaseRes` + `lintVitalRelease` passed.
+- **`MultiDL-v1.0.9-arm64-v8a.apk`:** **`59 MB`** — SHA-256: `dc05825813b19b938b7f2d4fc803b2056ece2cbaa9785667a55a472d847ca261`
+- **`MultiDL-v1.0.9-armeabi-v7a.apk`:** **`52 MB`** — SHA-256: `0c937db482960332157c72cdafe83def1812e8b5ad14a165375991f7c186965b`
+- **R8 Mapping Verified:** `org.apache.commons.compress.archivers.zip.{AsiExtraField,ExtraFieldUtils,X5455_ExtendedTimestamp,X7875_NewUnix,ZipArchiveInputStream}` all preserved un-obfuscated with constructors intact.
 - **Embedded `yt-dlp`:** verified intact in both APKs (`res/Nc`, `3,080,686` bytes → `2026.12.12`).
-- **Signing Cert SHA-256:** `c5ba33acbac3d12b06b7d646843a077fa4827ebf9edd84c4b2196758be1ccc1a` (same as `v1.0.6` and `v1.0.7` — installs directly over them without uninstalling!).
+- **Signing Cert SHA-256:** `c5ba33acbac3d12b06b7d646843a077fa4827ebf9edd84c4b2196758be1ccc1a` (same as `v1.0.6`–`v1.0.8` — installs directly as an update without uninstalling!).
 
 ---
 
 ## 5. Exact Stopping Point
-- Everything for **`v1.0.8`** is **complete, compiled, verified, uploaded to Google Drive (`59 MB` arm64 + `52 MB` armv7), and pushed/released on GitHub** (`Mohamed647802/MultiDL`, branch `main`, tag `v1.0.8`).
-- No pending background jobs, no uncommitted code edits, zero compile warnings.
-- Waiting for the user to install `MultiDL-v1.0.8-arm64-v8a.apk` and confirm the instant link-analysis speed!
+- Everything for **`v1.0.9`** is **complete, compiled, verified, uploaded to Google Drive (`59 MB` arm64 + `52 MB` armv7), and pushed/released on GitHub** (`Mohamed647802/MultiDL`, branch `main`, tag `v1.0.9`).
+- Also answered the user's iOS `SideStore` question: Apple removed `LocalDevVPN` from the App Store (~Dec 10, 2026); the official free replacement is **WireGuard** (`https://apps.apple.com/app/wireguard/id1441195209`) paired with SideStore's built-in WireGuard proxy mode, or **Sideloadly** (`https://sideloadly.io`) from PC.
+- Waiting for the user to install `MultiDL-v1.0.9-arm64-v8a.apk` and confirm downloads work smoothly with zero crashes!
 
 ---
 

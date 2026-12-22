@@ -38,31 +38,23 @@ class DownloadForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val initial = buildNotification(emptyList())
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                initial,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, initial)
-        }
-
         val queue = (application as MultiDLApp).container.queueManager
+        ensureForeground(activeTasksFrom(queue.tasks.value))
+
         scope.launch {
             queue.tasks.collectLatest { tasks ->
-                val active = tasks.filter {
-                    it.status == DownloadStatus.DOWNLOADING ||
-                        it.status == DownloadStatus.MERGING ||
-                        it.status == DownloadStatus.QUEUED
-                }
+                val active = activeTasksFrom(tasks)
                 if (active.isEmpty()) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    kotlinx.coroutines.delay(400)
+                    if (activeTasksFrom(queue.tasks.value).isEmpty()) {
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        stopSelf()
+                    }
                 } else {
-                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIFICATION_ID, buildNotification(active))
+                    runCatching {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.notify(NOTIFICATION_ID, buildNotification(active))
+                    }
                 }
             }
         }
@@ -70,6 +62,7 @@ class DownloadForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val queue = (application as MultiDLApp).container.queueManager
+        ensureForeground(activeTasksFrom(queue.tasks.value))
         when (intent?.action) {
             ACTION_PAUSE_ALL -> queue.pauseAllActive()
             ACTION_CANCEL_TASK -> {
@@ -77,6 +70,31 @@ class DownloadForegroundService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun activeTasksFrom(tasks: List<DownloadTask>): List<DownloadTask> {
+        return tasks.filter {
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.MERGING ||
+                it.status == DownloadStatus.QUEUED
+        }
+    }
+
+    private fun ensureForeground(activeTasks: List<DownloadTask>) {
+        runCatching {
+            val notification = buildNotification(activeTasks)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.onFailure {
+            android.util.Log.w("MultiDL.Service", "startForeground failed safely: ${it.message}")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -174,15 +192,17 @@ class DownloadForegroundService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_desc)
+            runCatching {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.notification_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = getString(R.string.notification_channel_desc)
+                }
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.createNotificationChannel(channel)
             }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
         }
     }
 

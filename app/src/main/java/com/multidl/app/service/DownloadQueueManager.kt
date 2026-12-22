@@ -50,12 +50,13 @@ class DownloadQueueManager(
             }
         }
         scope.launch {
-            val saved = preferences.tasksFlow.first()
-            // Restore interrupted active downloads as PAUSED so user can resume them
+            val saved = runCatching { preferences.tasksFlow.first() }.getOrDefault(emptyList())
+            // Restore interrupted active/queued downloads as PAUSED so cold startup never triggers background FGS crashes
             val restored = saved.map { task ->
                 if (task.status == DownloadStatus.DOWNLOADING ||
                     task.status == DownloadStatus.MERGING ||
-                    task.status == DownloadStatus.ANALYZING
+                    task.status == DownloadStatus.ANALYZING ||
+                    task.status == DownloadStatus.QUEUED
                 ) {
                     task.copy(status = DownloadStatus.PAUSED, speedText = "", etaSeconds = -1L)
                 } else {
@@ -63,7 +64,6 @@ class DownloadQueueManager(
                 }
             }
             _tasks.value = restored
-            dispatchQueue()
         }
     }
 
@@ -256,13 +256,15 @@ class DownloadQueueManager(
                 }
             } catch (_: CancellationException) {
                 // Handled by pause/cancel methods
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 if (manuallyPausedIds.contains(task.id) || manuallyCanceledIds.contains(task.id)) {
                     return@launch
                 }
+                android.util.Log.e("MultiDL.Queue", "Task ${task.id} failed", e)
                 val latest = _tasks.value.firstOrNull { it.id == task.id }
                 val maxRetries = currentSettings.autoRetryCount.coerceIn(0, 5)
-                if (latest != null && latest.retryCount < maxRetries) {
+                val isRecoverable = e is Exception
+                if (isRecoverable && latest != null && latest.retryCount < maxRetries) {
                     updateTask(task.id) {
                         it.copy(
                             status = DownloadStatus.QUEUED,
@@ -279,7 +281,7 @@ class DownloadQueueManager(
                             status = DownloadStatus.FAILED,
                             speedText = "",
                             etaSeconds = -1L,
-                            errorMessage = e.message?.take(220) ?: "Download failed"
+                            errorMessage = (e.message ?: e.javaClass.simpleName).take(220)
                         )
                     }
                 }
@@ -302,7 +304,7 @@ class DownloadQueueManager(
     private fun persistTasks() {
         val snapshot = _tasks.value
         scope.launch {
-            preferences.saveTasks(snapshot)
+            runCatching { preferences.saveTasks(snapshot) }
         }
     }
 

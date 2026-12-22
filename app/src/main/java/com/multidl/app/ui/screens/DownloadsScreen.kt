@@ -149,7 +149,7 @@ fun DownloadsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(filtered, key = { it.id }) { task ->
+                items(filtered.distinctBy { it.id }, key = { it.id }) { task ->
                     DownloadTaskCard(
                         task = task,
                         strings = strings,
@@ -238,8 +238,9 @@ private fun DownloadTaskCard(
             }
 
             if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.MERGING) {
+                val safeProgress = if (task.progress.isFinite()) (task.progress / 100f).coerceIn(0f, 1f) else 0f
                 LinearProgressIndicator(
-                    progress = { (task.progress / 100f).coerceIn(0f, 1f) },
+                    progress = { safeProgress },
                     color = if (task.status == DownloadStatus.MERGING) AppSecondary else AppPrimary,
                     trackColor = AppSurfaceElevated,
                     modifier = Modifier

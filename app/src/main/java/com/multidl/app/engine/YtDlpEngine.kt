@@ -95,6 +95,8 @@ class YtDlpEngine(private val context: Context) {
                 initialized = true
                 Log.i(tag, "Engine initialized (aria2c=$aria2cAvailable)")
                 Unit
+            }.onFailure {
+                Log.e(tag, "Engine initialization failed", it)
             }
         }
     }
@@ -866,9 +868,10 @@ class YtDlpEngine(private val context: Context) {
                         line.contains("[ExtractAudio]", ignoreCase = true) ||
                         line.contains("[VideoRemuxer]", ignoreCase = true) ||
                         progress >= 99.9f
+                    val safePct = if (progress.isFinite()) progress.coerceIn(0f, 100f) else 0f
                     onProgress(
                         DownloadProgressUpdate(
-                            progress = progress.coerceIn(0f, 100f),
+                            progress = safePct,
                             etaSeconds = etaInSeconds,
                             speedText = speedMatch,
                             isMerging = merging
