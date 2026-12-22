@@ -1,0 +1,382 @@
+package com.multidl.app
+
+import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.core.content.ContextCompat
+import com.multidl.app.core.AppLanguage
+import com.multidl.app.core.DownloadStatus
+import com.multidl.app.core.SiteId
+import com.multidl.app.sites.SiteRegistry
+import com.multidl.app.ui.MainViewModel
+import com.multidl.app.ui.components.SaveLocationDialog
+import com.multidl.app.ui.components.stringsFor
+import com.multidl.app.ui.screens.BrowserSnifferScreen
+import com.multidl.app.ui.screens.DownloadsScreen
+import com.multidl.app.ui.screens.HomeScreen
+import com.multidl.app.ui.screens.SettingsScreen
+import com.multidl.app.ui.screens.SiteWorkspaceScreen
+import com.multidl.app.ui.theme.AppBg
+import com.multidl.app.ui.theme.AppPrimary
+import com.multidl.app.ui.theme.AppSurface
+import com.multidl.app.ui.theme.AppTextPrimary
+import com.multidl.app.ui.theme.AppTextSecondary
+import com.multidl.app.ui.theme.MultiDLTheme
+
+private enum class AppTab {
+    SITES, WORKSPACE, BROWSER, DOWNLOADS, SETTINGS
+}
+
+private enum class FolderPickTarget {
+    PENDING_SAVE, GLOBAL_DEFAULT, SITE_CUSTOM
+}
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: MainViewModel by viewModels()
+
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* optional notification permission */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        val sharedUrl = handleIncomingShareIntent(intent)
+
+        setContent {
+            MultiDLTheme {
+                MultiDLRoot(
+                    viewModel = viewModel,
+                    initialSharedUrl = sharedUrl
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingShareIntent(intent)?.let { url ->
+            viewModel.openUrlAutoDetected(url)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clipText = cb?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+            viewModel.onClipboardTextChecked(clipText)
+        }
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?): String? {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+            return SiteRegistry.extractUrlsFromText(sharedText).firstOrNull()
+        }
+        return null
+    }
+}
+
+@Composable
+private fun MultiDLRoot(
+    viewModel: MainViewModel,
+    initialSharedUrl: String?
+) {
+    val context = LocalContext.current
+    val settings by viewModel.settings.collectAsState()
+    val tasks by viewModel.tasks.collectAsState()
+    val workspace by viewModel.workspace.collectAsState()
+    val clipboardUrl by viewModel.clipboardBannerUrl.collectAsState()
+    val pendingSave by viewModel.pendingSaveRequest.collectAsState()
+    val toastMsg by viewModel.toastMessage.collectAsState()
+    val isUpdatingEngine by viewModel.isUpdatingEngine.collectAsState()
+    val engineUpdateStatus by viewModel.engineUpdateStatus.collectAsState()
+    val capturedStreams by viewModel.capturedStreams.collectAsState()
+
+    val strings = remember(settings.language) { stringsFor(settings.language) }
+    val layoutDir = if (settings.language == AppLanguage.AR) LayoutDirection.Rtl else LayoutDirection.Ltr
+
+    var currentTab by remember {
+        mutableStateOf(if (!initialSharedUrl.isNullOrBlank()) AppTab.WORKSPACE else AppTab.SITES)
+    }
+    var folderPickTarget by remember { mutableStateOf(FolderPickTarget.GLOBAL_DEFAULT) }
+    var siteIdForFolderPick by remember { mutableStateOf<SiteId?>(null) }
+
+    LaunchedEffect(initialSharedUrl) {
+        if (!initialSharedUrl.isNullOrBlank()) {
+            viewModel.openUrlAutoDetected(initialSharedUrl)
+            currentTab = AppTab.WORKSPACE
+        }
+    }
+
+    LaunchedEffect(toastMsg) {
+        toastMsg?.let {
+            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            viewModel.clearToast()
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            when (folderPickTarget) {
+                FolderPickTarget.PENDING_SAVE -> viewModel.updatePendingSaveFolder(uri)
+                FolderPickTarget.GLOBAL_DEFAULT -> viewModel.setGlobalDefaultFolder(uri)
+                FolderPickTarget.SITE_CUSTOM -> siteIdForFolderPick?.let { viewModel.updateSiteFolder(it, uri) }
+            }
+        }
+    }
+
+    val txtBatchPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val content = runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            }.getOrDefault("")
+            viewModel.importBatchFromText(content)
+            currentTab = AppTab.DOWNLOADS
+        }
+    }
+
+    val activeDownloadCount = remember(tasks) {
+        tasks.count {
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.MERGING ||
+                it.status == DownloadStatus.QUEUED
+        }
+    }
+
+    CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
+        Scaffold(
+            containerColor = AppBg,
+            bottomBar = {
+                NavigationBar(containerColor = AppSurface) {
+                    val itemColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = AppPrimary,
+                        selectedTextColor = AppPrimary,
+                        unselectedIconColor = AppTextSecondary,
+                        unselectedTextColor = AppTextSecondary,
+                        indicatorColor = AppPrimary.copy(alpha = 0.16f)
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.SITES || currentTab == AppTab.WORKSPACE,
+                        onClick = { currentTab = AppTab.SITES },
+                        icon = { Icon(Icons.Rounded.Apps, contentDescription = strings.navSites) },
+                        label = { Text(strings.navSites) },
+                        colors = itemColors
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.BROWSER,
+                        onClick = { currentTab = AppTab.BROWSER },
+                        icon = { Icon(Icons.Rounded.Public, contentDescription = strings.navBrowser) },
+                        label = { Text(strings.navBrowser) },
+                        colors = itemColors
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.DOWNLOADS,
+                        onClick = { currentTab = AppTab.DOWNLOADS },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (activeDownloadCount > 0) {
+                                        Badge(containerColor = AppPrimary, contentColor = AppTextPrimary) {
+                                            Text("$activeDownloadCount")
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = strings.navDownloads)
+                            }
+                        },
+                        label = { Text(strings.navDownloads) },
+                        colors = itemColors
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.SETTINGS,
+                        onClick = { currentTab = AppTab.SETTINGS },
+                        icon = { Icon(Icons.Rounded.Settings, contentDescription = strings.navSettings) },
+                        label = { Text(strings.navSettings) },
+                        colors = itemColors
+                    )
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when (currentTab) {
+                    AppTab.SITES -> HomeScreen(
+                        settings = settings,
+                        strings = strings,
+                        clipboardUrl = clipboardUrl,
+                        onOpenClipboardUrl = { url ->
+                            viewModel.dismissClipboardBanner()
+                            viewModel.openUrlAutoDetected(url)
+                            currentTab = AppTab.WORKSPACE
+                        },
+                        onDismissClipboard = { viewModel.dismissClipboardBanner() },
+                        onSelectSite = { siteId ->
+                            viewModel.selectSite(siteId)
+                            currentTab = AppTab.WORKSPACE
+                        },
+                        onImportBatchTxt = { txtBatchPicker.launch(arrayOf("text/plain")) },
+                        onOpenBrowserSniffer = { currentTab = AppTab.BROWSER }
+                    )
+
+                    AppTab.WORKSPACE -> SiteWorkspaceScreen(
+                        state = workspace,
+                        settings = settings,
+                        strings = strings,
+                        onBack = { currentTab = AppTab.SITES },
+                        onUrlChanged = viewModel::updateUrlInput,
+                        onClearUrl = viewModel::clearUrlInput,
+                        onAnalyze = viewModel::analyzeCurrentUrl,
+                        onImportBatchTxt = { txtBatchPicker.launch(arrayOf("text/plain")) },
+                        onOpenBrowserSniffer = { currentTab = AppTab.BROWSER },
+                        onSelectAudioTab = viewModel::setAudioOnlyTab,
+                        onSelectFormat = viewModel::selectFormatOption,
+                        onTogglePlaylistEntry = viewModel::togglePlaylistEntry,
+                        onSelectAllPlaylist = viewModel::setAllPlaylistEntries,
+                        onStartDownload = viewModel::requestStartDownloadFromAnalysis,
+                        onOpenSiteSettings = { viewModel.setShowSiteSettings(true) },
+                        onDismissSiteSettings = { viewModel.setShowSiteSettings(false) },
+                        onUpdateSiteQuality = viewModel::updateSiteDefaultQuality,
+                        onUpdateSiteFormat = viewModel::updateSiteDefaultFormat,
+                        onUpdateSiteNoWatermark = viewModel::updateSiteNoWatermark,
+                        onPickSiteFolder = { siteId ->
+                            folderPickTarget = FolderPickTarget.SITE_CUSTOM
+                            siteIdForFolderPick = siteId
+                            folderPicker.launch(null)
+                        },
+                        onResetSiteFolder = { siteId -> viewModel.updateSiteFolder(siteId, null) },
+                        onUpdateSiteSaveMode = viewModel::updateSiteSaveModeOverride
+                    )
+
+                    AppTab.BROWSER -> BrowserSnifferScreen(
+                        capturedStreams = capturedStreams,
+                        strings = strings,
+                        onStreamDetected = viewModel::recordCapturedStream,
+                        onClearCaptured = viewModel::clearCapturedStreams,
+                        onSendToDownloader = { url ->
+                            viewModel.openUrlAutoDetected(url)
+                            currentTab = AppTab.WORKSPACE
+                        }
+                    )
+
+                    AppTab.DOWNLOADS -> DownloadsScreen(
+                        tasks = tasks,
+                        strings = strings,
+                        onPause = viewModel.queueManager::pauseTask,
+                        onResume = viewModel.queueManager::resumeTask,
+                        onRetry = viewModel.queueManager::retryTask,
+                        onCancel = viewModel.queueManager::cancelTask,
+                        onRemove = viewModel.queueManager::removeTask,
+                        onOpen = { task -> viewModel.storageManager.openFile(task.outputFileUri, task.outputFormat) },
+                        onShare = { task -> viewModel.storageManager.shareFile(task.outputFileUri, task.outputFormat) },
+                        onClearFinished = viewModel.queueManager::clearFinished
+                    )
+
+                    AppTab.SETTINGS -> SettingsScreen(
+                        settings = settings,
+                        strings = strings,
+                        isUpdatingEngine = isUpdatingEngine,
+                        engineUpdateStatus = engineUpdateStatus,
+                        onSetLanguage = viewModel::setLanguage,
+                        onSetSaveMode = viewModel::setGlobalSaveMode,
+                        onPickDefaultFolder = {
+                            folderPickTarget = FolderPickTarget.GLOBAL_DEFAULT
+                            folderPicker.launch(null)
+                        },
+                        onResetDefaultFolder = viewModel::resetGlobalDefaultFolder,
+                        onManualUpdateEngine = viewModel::triggerManualEngineUpdate,
+                        onSetMaxConcurrent = viewModel::setMaxConcurrent,
+                        onSetAria2c = viewModel::setAria2cEnabled,
+                        onSetAutoRetry = viewModel::setAutoRetryCount,
+                        onSetClipboardDetect = viewModel::setClipboardDetect,
+                        onUpdateSiteQuality = viewModel::updateSiteDefaultQuality,
+                        onUpdateSiteFormat = viewModel::updateSiteDefaultFormat,
+                        onUpdateSiteNoWatermark = viewModel::updateSiteNoWatermark,
+                        onPickSiteFolder = { siteId ->
+                            folderPickTarget = FolderPickTarget.SITE_CUSTOM
+                            siteIdForFolderPick = siteId
+                            folderPicker.launch(null)
+                        },
+                        onResetSiteFolder = { siteId -> viewModel.updateSiteFolder(siteId, null) },
+                        onUpdateSiteSaveMode = viewModel::updateSiteSaveModeOverride
+                    )
+                }
+            }
+        }
+
+        // Save Location Prompt before download starts (defaults to ASK_EVERY_TIME)
+        pendingSave?.let { req ->
+            SaveLocationDialog(
+                request = req,
+                strings = strings,
+                onPickFolder = {
+                    folderPickTarget = FolderPickTarget.PENDING_SAVE
+                    folderPicker.launch(null)
+                },
+                onResetDefault = viewModel::resetPendingSaveFolderToDefault,
+                onConfirm = { makeAuto ->
+                    viewModel.confirmPendingSave(makeAuto)
+                    currentTab = AppTab.DOWNLOADS
+                },
+                onDismiss = viewModel::dismissPendingSave
+            )
+        }
+    }
+}

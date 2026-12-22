@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">حمّل الكل</string>
+    <string name="notification_channel_name">التحميلات الجارية</string>
+    <string name="notification_channel_desc">يعرض حالة وتقدم تحميل الفيديو والصوت في الخلفية</string>
+</resources>
