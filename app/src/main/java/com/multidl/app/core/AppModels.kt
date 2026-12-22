@@ -50,9 +50,40 @@ data class SiteSettings(
     val defaultQualityHeight: Int = 1080, // 0 = best available
     val defaultFormat: OutputFormat = OutputFormat.MP4,
     val preferNoWatermark: Boolean = true,
+    val preferCompactSize: Boolean = true, // Prefers efficient AV1/VP9 codecs (50-65% smaller real size)
     val customFolderUri: String? = null,
     val customFolderLabel: String? = null,
     val saveModeOverride: SaveMode? = null
+)
+
+@Serializable
+data class BrowserTabState(
+    val id: String,
+    val url: String = "https://www.google.com",
+    val title: String = "Google"
+)
+
+@Serializable
+data class BrowserBookmark(
+    val title: String,
+    val url: String
+)
+
+@Serializable
+data class BrowserPreferences(
+    val tabs: List<BrowserTabState> = listOf(
+        BrowserTabState(id = "tab_default", url = "https://www.google.com", title = "Google")
+    ),
+    val activeTabIndex: Int = 0,
+    val desktopMode: Boolean = false,
+    val adBlockEnabled: Boolean = true,
+    val bookmarks: List<BrowserBookmark> = listOf(
+        BrowserBookmark("YouTube", "https://m.youtube.com"),
+        BrowserBookmark("TikTok", "https://www.tiktok.com"),
+        BrowserBookmark("Instagram", "https://www.instagram.com"),
+        BrowserBookmark("Facebook", "https://m.facebook.com"),
+        BrowserBookmark("Dailymotion", "https://www.dailymotion.com")
+    )
 )
 
 @Serializable
@@ -63,18 +94,19 @@ data class GlobalSettings(
     val defaultFolderLabel: String = "Download/MultiDL",
     val lastUsedFolderUri: String? = null,
     val lastUsedFolderLabel: String = "Download/MultiDL",
-    val maxConcurrentDownloads: Int = 2,
+    val maxConcurrentDownloads: Int = 3,
     val useAria2cAccelerator: Boolean = true,
     val autoRetryCount: Int = 2,
     val autoDetectClipboard: Boolean = true,
-    val ytDlpVersion: String = "0.18.1 (bundled)",
+    val ytDlpVersion: String = "2026.12.12 (bundled)",
     val perSiteSettings: Map<SiteId, SiteSettings> = emptyMap()
 ) {
     fun settingsFor(siteId: SiteId, defaultQuality: Int, defaultFormat: OutputFormat): SiteSettings {
         return perSiteSettings[siteId] ?: SiteSettings(
             defaultQualityHeight = defaultQuality,
             defaultFormat = defaultFormat,
-            preferNoWatermark = (siteId == SiteId.TIKTOK)
+            preferNoWatermark = (siteId == SiteId.TIKTOK),
+            preferCompactSize = true
         )
     }
 }
@@ -92,7 +124,8 @@ data class VideoFormatOption(
     val hasEmbeddedAudio: Boolean,
     val outputFormat: OutputFormat,
     val formatSelector: String,
-    val estimatedTotalBytes: Long?
+    val estimatedTotalBytes: Long?,
+    val isExactSize: Boolean = false
 )
 
 data class PlaylistEntry(
@@ -103,6 +136,15 @@ data class PlaylistEntry(
     val durationSeconds: Long?,
     val thumbnailUrl: String?,
     val selected: Boolean = true
+)
+
+data class SearchResultItem(
+    val id: String,
+    val title: String,
+    val url: String,
+    val uploader: String?,
+    val durationSeconds: Long?,
+    val thumbnailUrl: String?
 )
 
 data class MediaAnalysisResult(

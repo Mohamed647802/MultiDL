@@ -21,6 +21,7 @@ interface SiteModule {
     val secondaryColorHex: Long
     val supportedExamples: List<String>
     val supportsWatermarkFreeOption: Boolean
+    val supportsCompactSizeOption: Boolean get() = false
     val supportsPlaylists: Boolean
     val defaultQualityHeight: Int
     val defaultFormat: OutputFormat
@@ -46,7 +47,8 @@ interface SiteModule {
     fun buildFormatSelector(
         requestedHeight: Int,
         format: OutputFormat,
-        preferNoWatermark: Boolean
+        preferNoWatermark: Boolean,
+        preferCompactSize: Boolean = true
     ): String {
         return when (format) {
             OutputFormat.M4A -> "bestaudio[ext=m4a]/bestaudio/best"

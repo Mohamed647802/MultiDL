@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -20,6 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Audiotrack
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,6 +71,7 @@ import coil.compose.AsyncImage
 import com.multidl.app.core.GlobalSettings
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.SaveMode
+import com.multidl.app.core.SearchResultItem
 import com.multidl.app.core.SiteId
 import com.multidl.app.core.SiteSettings
 import com.multidl.app.core.VideoFormatOption
@@ -96,6 +99,7 @@ fun SiteWorkspaceScreen(
     onUrlChanged: (String) -> Unit,
     onClearUrl: () -> Unit,
     onAnalyze: () -> Unit,
+    onSelectSearchResult: (SearchResultItem) -> Unit,
     onImportBatchTxt: () -> Unit,
     onOpenBrowserSniffer: () -> Unit,
     onSelectAudioTab: (Boolean) -> Unit,
@@ -108,6 +112,7 @@ fun SiteWorkspaceScreen(
     onUpdateSiteQuality: (SiteId, Int) -> Unit,
     onUpdateSiteFormat: (SiteId, OutputFormat) -> Unit,
     onUpdateSiteNoWatermark: (SiteId, Boolean) -> Unit,
+    onUpdateSiteCompactSize: (SiteId, Boolean) -> Unit,
     onPickSiteFolder: (SiteId) -> Unit,
     onResetSiteFolder: (SiteId) -> Unit,
     onUpdateSiteSaveMode: (SiteId, SaveMode?) -> Unit
@@ -117,6 +122,8 @@ fun SiteWorkspaceScreen(
     val accent = Color(module.accentColorHex)
     val secondary = Color(module.secondaryColorHex)
     val clipboardManager = LocalClipboardManager.current
+    val supportsSmartSearch = module.id == SiteId.GENERIC || module.id == SiteId.YOUTUBE
+    val isBusy = state.isAnalyzing || state.isSearching
 
     Column(
         modifier = Modifier
@@ -181,7 +188,7 @@ fun SiteWorkspaceScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            // URL input card
+            // URL / Smart Search input card
             item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -196,8 +203,15 @@ fun SiteWorkspaceScreen(
                         OutlinedTextField(
                             value = state.urlInput,
                             onValueChange = onUrlChanged,
-                            placeholder = { Text(strings.pasteUrlHint, color = AppTextSecondary) },
+                            placeholder = {
+                                Text(
+                                    if (supportsSmartSearch) strings.smartSearchHint else strings.pasteUrlHint,
+                                    color = AppTextSecondary
+                                )
+                            },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { if (!isBusy) onAnalyze() }),
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = accent,
@@ -259,7 +273,7 @@ fun SiteWorkspaceScreen(
 
                         Button(
                             onClick = onAnalyze,
-                            enabled = !state.isAnalyzing,
+                            enabled = !isBusy,
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = accent,
@@ -269,18 +283,24 @@ fun SiteWorkspaceScreen(
                                 .fillMaxWidth()
                                 .height(48.dp)
                         ) {
-                            if (state.isAnalyzing) {
+                            if (isBusy) {
                                 CircularProgressIndicator(
                                     color = Color(0xFF0A0F18),
                                     strokeWidth = 2.dp,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(strings.analyzing, fontWeight = FontWeight.Bold)
+                                Text(
+                                    if (state.isSearching) strings.searching else strings.analyzing,
+                                    fontWeight = FontWeight.Bold
+                                )
                             } else {
                                 Icon(Icons.Rounded.Search, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(strings.analyze, fontWeight = FontWeight.Bold)
+                                Text(
+                                    if (supportsSmartSearch) strings.searchOrAnalyze else strings.analyze,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
 
@@ -303,6 +323,70 @@ fun SiteWorkspaceScreen(
                 }
             }
 
+            // Smart Search Results (when user searched by keywords)
+            if (state.searchResults.isNotEmpty() && state.analysisResult == null) {
+                item {
+                    Text(
+                        text = strings.searchResultsTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = accent
+                    )
+                }
+                items(state.searchResults, key = { it.id }) { item ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = AppSurface,
+                        border = BorderStroke(1.dp, AppBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onSelectSearchResult(item) }
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(10.dp)
+                        ) {
+                            if (!item.thumbnailUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = item.thumbnailUrl,
+                                    contentDescription = item.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(width = 104.dp, height = 62.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(AppSurfaceElevated)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontSize = 14.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                val meta = buildList {
+                                    item.uploader?.let { add(it) }
+                                    val dur = formatDuration(item.durationSeconds)
+                                    if (dur.isNotBlank()) add(dur)
+                                }.joinToString(" • ")
+                                if (meta.isNotBlank()) {
+                                    Text(text = meta, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Analysis result card
             val analysis = state.analysisResult
             if (analysis != null) {
@@ -317,7 +401,6 @@ fun SiteWorkspaceScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.padding(14.dp)
                         ) {
-                            // Thumbnail + metadata
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -352,7 +435,6 @@ fun SiteWorkspaceScreen(
                                 }
                             }
 
-                            // Mode tabs: Video MP4 (with original audio) vs Audio Only
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
@@ -396,7 +478,6 @@ fun SiteWorkspaceScreen(
                                 }
                             }
 
-                            // Quality / format options list
                             val options = if (state.audioOnlyTabSelected) analysis.audioOptions else analysis.videoOptions
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 options.forEach { opt ->
@@ -409,7 +490,6 @@ fun SiteWorkspaceScreen(
                                 }
                             }
 
-                            // Download button
                             val selectedCount = if (analysis.isPlaylist) analysis.playlistEntries.count { it.selected } else 1
                             Button(
                                 onClick = onStartDownload,
@@ -431,7 +511,6 @@ fun SiteWorkspaceScreen(
                     }
                 }
 
-                // Playlist entry picker
                 if (analysis.isPlaylist && analysis.playlistEntries.isNotEmpty()) {
                     item {
                         Row(
@@ -500,6 +579,7 @@ fun SiteWorkspaceScreen(
             onUpdateQuality = { onUpdateSiteQuality(module.id, it) },
             onUpdateFormat = { onUpdateSiteFormat(module.id, it) },
             onUpdateNoWatermark = { onUpdateSiteNoWatermark(module.id, it) },
+            onUpdateCompactSize = { onUpdateSiteCompactSize(module.id, it) },
             onPickFolder = { onPickSiteFolder(module.id) },
             onResetFolder = { onResetSiteFolder(module.id) },
             onUpdateSaveMode = { onUpdateSiteSaveMode(module.id, it) }
@@ -539,7 +619,7 @@ private fun FormatOptionRow(
                     text = option.label,
                     style = MaterialTheme.typography.titleMedium,
                     fontSize = 14.sp,
-                    color = if (selected) AppTextPrimary else AppTextPrimary
+                    color = AppTextPrimary
                 )
                 val details = buildList {
                     add(option.outputFormat.extension.uppercase())
@@ -549,7 +629,7 @@ private fun FormatOptionRow(
                 Text(text = details, style = MaterialTheme.typography.bodySmall)
             }
             Text(
-                text = formatBytes(option.estimatedTotalBytes),
+                text = formatBytes(option.estimatedTotalBytes, isExact = option.isExactSize),
                 style = MaterialTheme.typography.labelLarge,
                 color = if (selected) accent else AppTextSecondary
             )
@@ -567,6 +647,7 @@ fun SiteSettingsDialog(
     onUpdateQuality: (Int) -> Unit,
     onUpdateFormat: (OutputFormat) -> Unit,
     onUpdateNoWatermark: (Boolean) -> Unit,
+    onUpdateCompactSize: (Boolean) -> Unit,
     onPickFolder: () -> Unit,
     onResetFolder: () -> Unit,
     onUpdateSaveMode: (SaveMode?) -> Unit
@@ -621,6 +702,23 @@ fun SiteSettingsDialog(
                                 selectedContainerColor = accent.copy(alpha = 0.22f),
                                 selectedLabelColor = accent
                             )
+                        )
+                    }
+                }
+
+                if (module.supportsCompactSizeOption) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(strings.compactSizeLabel, style = MaterialTheme.typography.titleMedium, fontSize = 14.sp)
+                            Text(strings.compactSizeDesc, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = siteSettings.preferCompactSize,
+                            onCheckedChange = onUpdateCompactSize,
+                            colors = SwitchDefaults.colors(checkedThumbColor = accent, checkedTrackColor = accent.copy(alpha = 0.35f))
                         )
                     }
                 }

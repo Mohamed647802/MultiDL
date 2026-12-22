@@ -85,6 +85,7 @@ fun SettingsScreen(
     onUpdateSiteQuality: (SiteId, Int) -> Unit,
     onUpdateSiteFormat: (SiteId, OutputFormat) -> Unit,
     onUpdateSiteNoWatermark: (SiteId, Boolean) -> Unit,
+    onUpdateSiteCompactSize: (SiteId, Boolean) -> Unit,
     onPickSiteFolder: (SiteId) -> Unit,
     onResetSiteFolder: (SiteId) -> Unit,
     onUpdateSiteSaveMode: (SiteId, SaveMode?) -> Unit
@@ -358,6 +359,7 @@ fun SettingsScreen(
             onUpdateQuality = { onUpdateSiteQuality(siteId, it) },
             onUpdateFormat = { onUpdateSiteFormat(siteId, it) },
             onUpdateNoWatermark = { onUpdateSiteNoWatermark(siteId, it) },
+            onUpdateCompactSize = { onUpdateSiteCompactSize(siteId, it) },
             onPickFolder = { onPickSiteFolder(siteId) },
             onResetFolder = { onResetSiteFolder(siteId) },
             onUpdateSaveMode = { onUpdateSiteSaveMode(siteId, it) }

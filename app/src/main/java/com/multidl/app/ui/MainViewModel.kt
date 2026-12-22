@@ -6,11 +6,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.multidl.app.MultiDLApp
 import com.multidl.app.core.AppLanguage
+import com.multidl.app.core.BrowserBookmark
+import com.multidl.app.core.BrowserPreferences
+import com.multidl.app.core.BrowserTabState
 import com.multidl.app.core.DownloadTask
 import com.multidl.app.core.GlobalSettings
 import com.multidl.app.core.MediaAnalysisResult
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.SaveMode
+import com.multidl.app.core.SearchResultItem
 import com.multidl.app.core.SiteId
 import com.multidl.app.core.SiteSettings
 import com.multidl.app.core.VideoFormatOption
@@ -41,8 +45,10 @@ data class WorkspaceState(
     val selectedSiteId: SiteId = SiteId.YOUTUBE,
     val urlInput: String = "",
     val isAnalyzing: Boolean = false,
+    val isSearching: Boolean = false,
     val analysisError: String? = null,
     val analysisResult: MediaAnalysisResult? = null,
+    val searchResults: List<SearchResultItem> = emptyList(),
     val audioOnlyTabSelected: Boolean = false,
     val selectedFormatOptionId: String? = null,
     val showSiteSettingsSheet: Boolean = false
@@ -56,6 +62,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val settings: StateFlow<GlobalSettings> = container.preferences.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, GlobalSettings())
+
+    val browserPrefs: StateFlow<BrowserPreferences> = container.preferences.browserPrefsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, BrowserPreferences())
 
     val tasks: StateFlow<List<DownloadTask>> = container.queueManager.tasks
 
@@ -96,8 +105,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openUrlAutoDetected(rawUrl: String) {
-        val module = SiteRegistry.detectForUrl(rawUrl)
-        selectSite(module.id, prefillUrl = rawUrl.trim())
+        val extracted = SiteRegistry.extractUrlsFromText(rawUrl).firstOrNull() ?: rawUrl.trim()
+        val module = SiteRegistry.detectForUrl(extracted)
+        selectSite(module.id, prefillUrl = extracted)
     }
 
     fun updateUrlInput(value: String) {
@@ -106,8 +116,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearUrlInput() {
         _workspace.update {
-            it.copy(urlInput = "", analysisResult = null, analysisError = null, selectedFormatOptionId = null)
+            it.copy(
+                urlInput = "",
+                analysisResult = null,
+                searchResults = emptyList(),
+                analysisError = null,
+                selectedFormatOptionId = null
+            )
         }
+    }
+
+    fun clearAnalysisResult(): Boolean {
+        val current = _workspace.value
+        if (current.analysisResult != null) {
+            _workspace.update { it.copy(analysisResult = null, selectedFormatOptionId = null, analysisError = null) }
+            return true
+        }
+        if (current.searchResults.isNotEmpty()) {
+            _workspace.update { it.copy(searchResults = emptyList(), analysisError = null) }
+            return true
+        }
+        return false
     }
 
     fun setAudioOnlyTab(isAudio: Boolean) {
@@ -158,29 +187,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _clipboardBannerUrl.value = null
     }
 
+    fun selectSearchResult(item: SearchResultItem) {
+        _workspace.update { it.copy(urlInput = item.url, analysisError = null) }
+        analyzeCurrentUrl()
+    }
+
     fun analyzeCurrentUrl() {
         val state = _workspace.value
-        val rawUrl = state.urlInput.trim()
-        if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
+        val rawInput = state.urlInput.trim()
+        if (rawInput.isBlank()) {
             _workspace.update {
                 it.copy(
                     analysisError = if (settings.value.language == AppLanguage.AR)
-                        "من فضلك أدخل رابطاً صحيحاً يبدأ بـ http أو https"
+                        "من فضلك أدخل رابطاً أو كلمات بحث"
                     else
-                        "Please enter a valid URL starting with http:// or https://"
+                        "Please enter a URL or search keywords"
                 )
             }
             return
         }
 
+        // Extract clean URL even if user pasted share text like "Check out this video https://..."
+        val extractedUrl = SiteRegistry.extractUrlsFromText(rawInput).firstOrNull()
+        if (extractedUrl == null) {
+            // If user typed keywords (not a URL) in Generic or YouTube, perform Smart Video Search!
+            if (state.selectedSiteId == SiteId.GENERIC || state.selectedSiteId == SiteId.YOUTUBE) {
+                runSmartSearch(rawInput)
+                return
+            }
+            // Also check if user typed a bare domain like "vimeo.com/123"
+            if (rawInput.contains(".") && !rawInput.contains(" ")) {
+                val withHttps = "https://$rawInput"
+                _workspace.update { it.copy(urlInput = withHttps) }
+                analyzeResolvedUrl(withHttps)
+                return
+            }
+            _workspace.update {
+                it.copy(
+                    analysisError = if (settings.value.language == AppLanguage.AR)
+                        "من فضلك أدخل رابطاً صحيحاً يبدأ بـ http أو https (أو استخدم قسم البحث العام للبحث بالكلمات)"
+                    else
+                        "Please enter a valid URL starting with http:// or https:// (or use Smart Search for keywords)"
+                )
+            }
+            return
+        }
+
+        if (extractedUrl != rawInput) {
+            _workspace.update { it.copy(urlInput = extractedUrl) }
+        }
+        analyzeResolvedUrl(extractedUrl)
+    }
+
+    private fun runSmartSearch(query: String) {
+        _workspace.update {
+            it.copy(
+                isSearching = true,
+                isAnalyzing = false,
+                analysisError = null,
+                analysisResult = null,
+                searchResults = emptyList()
+            )
+        }
+        viewModelScope.launch {
+            val res = container.engine.searchVideos(query)
+            res.onSuccess { items ->
+                _workspace.update {
+                    it.copy(
+                        isSearching = false,
+                        searchResults = items,
+                        analysisError = if (items.isEmpty()) {
+                            if (settings.value.language == AppLanguage.AR) "لم يتم العثور على نتائج لهذا البحث"
+                            else "No videos found for this query"
+                        } else null
+                    )
+                }
+            }.onFailure { err ->
+                _workspace.update {
+                    it.copy(
+                        isSearching = false,
+                        analysisError = err.message?.take(220) ?: "Search failed"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun analyzeResolvedUrl(rawUrl: String) {
+        val state = _workspace.value
         val module = SiteRegistry.byId(state.selectedSiteId)
+        val detectedModule = if (module.id == SiteId.GENERIC) SiteRegistry.detectForUrl(rawUrl) else module
         val siteCfg = settings.value.settingsFor(
-            module.id,
-            module.defaultQualityHeight,
-            module.defaultFormat
+            detectedModule.id,
+            detectedModule.defaultQualityHeight,
+            detectedModule.defaultFormat
         )
 
-        _workspace.update { it.copy(isAnalyzing = true, analysisError = null, analysisResult = null) }
+        _workspace.update { it.copy(isAnalyzing = true, isSearching = false, analysisError = null, analysisResult = null) }
 
         viewModelScope.launch {
             val result = container.engine.analyzeUrl(rawUrl, module, siteCfg)
@@ -294,7 +397,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val selector = module.buildFormatSelector(
                 requestedHeight = siteCfg.defaultQualityHeight,
                 format = siteCfg.defaultFormat,
-                preferNoWatermark = siteCfg.preferNoWatermark
+                preferNoWatermark = siteCfg.preferNoWatermark,
+                preferCompactSize = siteCfg.preferCompactSize
             )
             val label = if (siteCfg.defaultFormat.isAudioOnly) {
                 siteCfg.defaultFormat.extension.uppercase()
@@ -463,6 +567,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateSiteCompactSize(siteId: SiteId, enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.updateSiteSettings(siteId) { it.copy(preferCompactSize = enabled) }
+        }
+    }
+
     fun updateSiteFolder(siteId: SiteId, uri: Uri?) {
         val label = uri?.let {
             storageManager.persistFolderPermission(it)
@@ -478,6 +588,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateSiteSaveModeOverride(siteId: SiteId, mode: SaveMode?) {
         viewModelScope.launch {
             container.preferences.updateSiteSettings(siteId) { it.copy(saveModeOverride = mode) }
+        }
+    }
+
+    // Persistent Smart Multi-Tab Browser Actions
+    fun saveBrowserTabs(tabs: List<BrowserTabState>, activeIndex: Int) {
+        if (tabs.isEmpty()) return
+        val safeIdx = activeIndex.coerceIn(0, tabs.lastIndex)
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs {
+                it.copy(tabs = tabs.take(10), activeTabIndex = safeIdx)
+            }
+        }
+    }
+
+    fun setBrowserDesktopMode(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { it.copy(desktopMode = enabled) }
+        }
+    }
+
+    fun setBrowserAdBlock(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { it.copy(adBlockEnabled = enabled) }
+        }
+    }
+
+    fun toggleBrowserBookmark(title: String, url: String) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) return
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { prefs ->
+                val exists = prefs.bookmarks.any { it.url == cleanUrl }
+                val updated = if (exists) {
+                    prefs.bookmarks.filterNot { it.url == cleanUrl }
+                } else {
+                    listOf(BrowserBookmark(title = title.ifBlank { cleanUrl }, url = cleanUrl)) + prefs.bookmarks
+                }
+                prefs.copy(bookmarks = updated.take(30))
+            }
         }
     }
 
@@ -504,9 +653,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _capturedStreams.update { list ->
             if (list.any { it.url == clean }) list
             else {
-                val ext = clean.substringBefore('?').substringAfterLast('.', "media").uppercase().take(6)
+                val lower = clean.substringBefore('?').lowercase()
+                val ext = when {
+                    lower.endsWith(".m3u8") -> "HLS/M3U8"
+                    lower.endsWith(".mpd") -> "DASH/MPD"
+                    lower.endsWith(".mp4") -> "MP4"
+                    lower.endsWith(".webm") -> "WEBM"
+                    lower.endsWith(".m4a") -> "M4A"
+                    lower.endsWith(".mp3") -> "MP3"
+                    clean.contains("videoplayback", true) -> "STREAM"
+                    else -> "VIDEO"
+                }
                 val host = SiteRegistry.detectForUrl(clean).badgeText
-                (listOf(CapturedStream(url = clean, label = "$host • $ext")) + list).take(25)
+                (listOf(CapturedStream(url = clean, label = "$host • $ext")) + list).take(30)
             }
         }
     }

@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.multidl.app.core.AppLanguage
+import com.multidl.app.core.BrowserPreferences
 import com.multidl.app.core.DownloadTask
 import com.multidl.app.core.GlobalSettings
 import com.multidl.app.core.SaveMode
@@ -24,6 +25,7 @@ class AppPreferencesRepository(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val settingsKey = stringPreferencesKey("global_settings_json")
     private val tasksKey = stringPreferencesKey("download_tasks_json")
+    private val browserKey = stringPreferencesKey("browser_prefs_json")
 
     val settingsFlow: Flow<GlobalSettings> = context.multiDlDataStore.data.map { prefs ->
         val raw = prefs[settingsKey] ?: return@map GlobalSettings()
@@ -35,6 +37,11 @@ class AppPreferencesRepository(private val context: Context) {
         runCatching { json.decodeFromString<List<DownloadTask>>(raw) }.getOrDefault(emptyList())
     }
 
+    val browserPrefsFlow: Flow<BrowserPreferences> = context.multiDlDataStore.data.map { prefs ->
+        val raw = prefs[browserKey] ?: return@map BrowserPreferences()
+        runCatching { json.decodeFromString<BrowserPreferences>(raw) }.getOrDefault(BrowserPreferences())
+    }
+
     suspend fun updateSettings(transform: (GlobalSettings) -> GlobalSettings) {
         context.multiDlDataStore.edit { prefs ->
             val current = prefs[settingsKey]?.let {
@@ -44,10 +51,20 @@ class AppPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun updateBrowserPrefs(transform: (BrowserPreferences) -> BrowserPreferences) {
+        context.multiDlDataStore.edit { prefs ->
+            val current = prefs[browserKey]?.let {
+                runCatching { json.decodeFromString<BrowserPreferences>(it) }.getOrNull()
+            } ?: BrowserPreferences()
+            prefs[browserKey] = json.encodeToString(transform(current))
+        }
+    }
+
     suspend fun updateSiteSettings(siteId: SiteId, transform: (SiteSettings) -> SiteSettings) {
         updateSettings { global ->
             val existing = global.perSiteSettings[siteId] ?: SiteSettings(
-                preferNoWatermark = (siteId == SiteId.TIKTOK)
+                preferNoWatermark = (siteId == SiteId.TIKTOK),
+                preferCompactSize = true
             )
             val updatedMap = global.perSiteSettings.toMutableMap().apply {
                 put(siteId, transform(existing))
@@ -83,7 +100,6 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun saveTasks(tasks: List<DownloadTask>) {
         context.multiDlDataStore.edit { prefs ->
-            // Keep latest 200 items so storage stays fast
             prefs[tasksKey] = json.encodeToString(tasks.take(200))
         }
     }

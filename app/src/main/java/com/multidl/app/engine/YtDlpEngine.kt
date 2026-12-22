@@ -5,6 +5,8 @@ import android.util.Log
 import com.multidl.app.core.MediaAnalysisResult
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.PlaylistEntry
+import com.multidl.app.core.SearchResultItem
+import com.multidl.app.core.SiteId
 import com.multidl.app.core.SiteSettings
 import com.multidl.app.core.VideoFormatOption
 import com.multidl.app.sites.SiteModule
@@ -28,6 +30,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
 import kotlin.math.roundToLong
 
 data class DownloadProgressUpdate(
@@ -47,12 +52,31 @@ class YtDlpEngine(private val context: Context) {
     private var aria2cAvailable = false
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
+    companion object {
+        private const val BUNDLED_YTDLP_MARKER = "yt-dlp.bundled_20261212"
+    }
+
     suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
         if (initialized) return@withContext Result.success(Unit)
         initMutex.withLock {
             if (initialized) return@withContext Result.success(Unit)
             runCatching {
+                // Ensure bundled yt-dlp 2026.12.12 replaces any stale pre-existing binary on upgrade once
+                val ytdlpDir = File(context.noBackupFilesDir, "youtubedl-android/yt-dlp")
+                val markerFile = File(ytdlpDir, BUNDLED_YTDLP_MARKER)
+                val ytdlpBin = File(ytdlpDir, "yt-dlp")
+                if (!markerFile.exists() && ytdlpBin.exists()) {
+                    runCatching { ytdlpBin.delete() }
+                }
+
                 YoutubeDL.getInstance().init(context)
+                if (!markerFile.exists()) {
+                    runCatching {
+                        if (!ytdlpDir.exists()) ytdlpDir.mkdirs()
+                        markerFile.createNewFile()
+                    }
+                }
+
                 FFmpeg.getInstance().init(context)
                 aria2cAvailable = runCatching {
                     Aria2c.getInstance().init(context)
@@ -69,8 +93,8 @@ class YtDlpEngine(private val context: Context) {
 
     fun getCurrentVersion(): String {
         return runCatching {
-            YoutubeDL.getInstance().version(context) ?: "0.18.1"
-        }.getOrDefault("0.18.1")
+            YoutubeDL.getInstance().version(context) ?: "2026.12.12"
+        }.getOrDefault("2026.12.12")
     }
 
     suspend fun updateEngineManually(): Result<String> = withContext(Dispatchers.IO) {
@@ -95,6 +119,53 @@ class YtDlpEngine(private val context: Context) {
         }
     }
 
+    /** Smart keyword search (ytsearch10) for the Universal / Smart Search tab. */
+    suspend fun searchVideos(query: String): Result<List<SearchResultItem>> = withContext(Dispatchers.IO) {
+        ensureInitialized().getOrElse { return@withContext Result.failure(it) }
+        runCatching {
+            val cleanQuery = query.trim()
+            val request = YoutubeDLRequest("ytsearch10:$cleanQuery")
+            request.addOption("--dump-single-json")
+            request.addOption("--flat-playlist")
+            request.addOption("--no-warnings")
+            request.addOption("--geo-bypass")
+            request.addOption("--no-check-certificates")
+            request.addOption("--socket-timeout", "15")
+
+            val response = YoutubeDL.getInstance().execute(request, "search_${System.nanoTime()}")
+            val payload = response.out.trim()
+            val jsonLine = payload.lineSequence().lastOrNull { it.trim().startsWith("{") } ?: payload
+            val root = json.parseToJsonElement(jsonLine).jsonObject
+            val entries = root["entries"]?.jsonArray.orEmpty()
+
+            entries.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: "Video"
+                val rawUrl = obj["webpage_url"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["url"]?.jsonPrimitive?.contentOrNull
+                    ?: "https://www.youtube.com/watch?v=$id"
+                val finalUrl = if (rawUrl.startsWith("http")) rawUrl else "https://www.youtube.com/watch?v=$rawUrl"
+                val uploader = obj["uploader"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["channel"]?.jsonPrimitive?.contentOrNull
+                val duration = obj["duration"]?.jsonPrimitive?.doubleOrNull?.roundToLong()
+                val thumb = obj["thumbnail"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["thumbnails"]?.let {
+                        (it as? JsonArray)?.lastOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                    }
+                    ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+                SearchResultItem(
+                    id = id,
+                    title = title,
+                    url = finalUrl,
+                    uploader = uploader,
+                    durationSeconds = duration,
+                    thumbnailUrl = thumb
+                )
+            }
+        }
+    }
+
     suspend fun analyzeUrl(
         rawUrl: String,
         siteModule: SiteModule,
@@ -102,13 +173,21 @@ class YtDlpEngine(private val context: Context) {
     ): Result<MediaAnalysisResult> = withContext(Dispatchers.IO) {
         ensureInitialized().getOrElse { return@withContext Result.failure(it) }
 
-        val url = siteModule.normalizeUrl(rawUrl)
+        // Smart auto-upgrade when user pastes a known platform link inside Generic
+        val effectiveModule = if (siteModule.id == SiteId.GENERIC) {
+            SiteRegistry.detectForUrl(rawUrl)
+        } else {
+            siteModule
+        }
+
+        val url = effectiveModule.normalizeUrl(rawUrl)
         val isDirect = SiteRegistry.isDirectMediaUrl(url)
+        val likelyPlaylist = SiteRegistry.isLikelyPlaylistUrl(url)
 
         val optionAttempts = mutableListOf<List<Pair<String, String>>>()
-        val baseOpts = siteModule.buildBaseOptions(siteSettings)
+        val baseOpts = effectiveModule.buildBaseOptions(siteSettings)
         optionAttempts += baseOpts
-        siteModule.buildFallbackOptionSets(siteSettings).forEach { extra ->
+        effectiveModule.buildFallbackOptionSets(siteSettings).forEach { extra ->
             optionAttempts += (baseOpts + extra)
         }
 
@@ -117,10 +196,15 @@ class YtDlpEngine(private val context: Context) {
             val attempt = runCatching {
                 val request = YoutubeDLRequest(url)
                 request.addOption("--dump-single-json")
-                request.addOption("--flat-playlist")
+                if (likelyPlaylist) {
+                    request.addOption("--flat-playlist")
+                } else {
+                    request.addOption("--no-playlist")
+                }
                 request.addOption("--no-warnings")
+                request.addOption("--no-check-formats")
                 request.addOption("--geo-bypass")
-                request.addOption("--socket-timeout", "20")
+                request.addOption("--socket-timeout", "15")
                 opts.forEach { (flag, value) ->
                     if (value.isEmpty()) request.addOption(flag) else request.addOption(flag, value)
                 }
@@ -130,53 +214,263 @@ class YtDlpEngine(private val context: Context) {
                 if (payload.isEmpty()) {
                     throw IllegalStateException("Empty metadata response from engine")
                 }
-                parseAnalysisJson(payload, url, siteModule, siteSettings, isDirect)
+                parseAnalysisJson(payload, url, effectiveModule, siteSettings, isDirect)
             }
 
             if (attempt.isSuccess) {
                 return@withContext attempt
             } else {
                 lastError = attempt.exceptionOrNull()
-                Log.w(tag, "Analysis attempt failed for ${siteModule.id}: ${lastError?.message}")
+                Log.w(tag, "Analysis attempt failed for ${effectiveModule.id}: ${lastError?.message}")
             }
         }
 
-        // Fallback for direct media URLs when yt-dlp metadata inspection fails
+        // Fallback 1: Direct media URL (.mp4 / .m3u8 / .mpd / .webm / .mov / .mp3 / .m4a)
         if (isDirect) {
-            val fileName = url.substringBefore('?').substringAfterLast('/').ifBlank { "direct_video" }
-            val ext = fileName.substringAfterLast('.', "mp4").lowercase()
-            val isAudio = ext in setOf("mp3", "m4a", "aac", "ogg", "opus")
-            val directVideoOpt = VideoFormatOption(
-                formatId = "direct",
-                label = "Direct Stream (${ext.uppercase()})",
-                height = 0,
-                fps = null,
-                vcodec = if (isAudio) null else ext,
-                acodec = "original",
-                ext = ext,
-                fileSizeBytes = null,
-                isAudioOnly = isAudio,
-                hasEmbeddedAudio = true,
-                outputFormat = if (isAudio) OutputFormat.M4A else OutputFormat.MP4,
-                formatSelector = "best",
-                estimatedTotalBytes = null
-            )
-            return@withContext Result.success(
-                MediaAnalysisResult(
-                    url = url,
-                    siteId = siteModule.id,
-                    title = fileName.substringBeforeLast('.'),
-                    uploader = SiteModule.extractHost(url),
-                    durationSeconds = null,
-                    thumbnailUrl = null,
-                    isDirectStream = true,
-                    videoOptions = if (isAudio) emptyList() else listOf(directVideoOpt),
-                    audioOptions = buildStandardAudioOptions(null)
-                )
-            )
+            val hlsResult = if (url.substringBefore('?').lowercase().endsWith(".m3u8")) {
+                parseHlsMasterPlaylist(url, effectiveModule, null, null)
+            } else {
+                null
+            }
+            if (hlsResult != null) return@withContext Result.success(hlsResult)
+
+            return@withContext Result.success(buildDirectStreamAnalysis(url, effectiveModule, null, null))
+        }
+
+        // Fallback 2: Smart HTML/DOM Deep Video Extractor for any website not natively handled by yt-dlp
+        val deepResult = deepExtractFromWebpage(url, effectiveModule, siteSettings)
+        if (deepResult != null) {
+            return@withContext Result.success(deepResult)
         }
 
         Result.failure(lastError ?: IllegalStateException("Failed to analyze URL"))
+    }
+
+    private fun buildDirectStreamAnalysis(
+        url: String,
+        siteModule: SiteModule,
+        overrideTitle: String?,
+        overrideThumb: String?
+    ): MediaAnalysisResult {
+        val fileName = url.substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { "direct_video" }
+        val ext = fileName.substringAfterLast('.', "mp4").lowercase()
+        val isAudio = ext in setOf("mp3", "m4a", "aac", "ogg", "opus")
+        val directVideoOpt = VideoFormatOption(
+            formatId = "direct",
+            label = "Direct Stream (${ext.uppercase()})",
+            height = 0,
+            fps = null,
+            vcodec = if (isAudio) null else ext,
+            acodec = "original",
+            ext = ext,
+            fileSizeBytes = null,
+            isAudioOnly = isAudio,
+            hasEmbeddedAudio = true,
+            outputFormat = if (isAudio) OutputFormat.M4A else OutputFormat.MP4,
+            formatSelector = "best",
+            estimatedTotalBytes = null
+        )
+        return MediaAnalysisResult(
+            url = url,
+            siteId = siteModule.id,
+            title = overrideTitle?.ifBlank { null } ?: fileName.substringBeforeLast('.'),
+            uploader = SiteModule.extractHost(url),
+            durationSeconds = null,
+            thumbnailUrl = overrideThumb,
+            isDirectStream = true,
+            videoOptions = if (isAudio) emptyList() else listOf(directVideoOpt),
+            audioOptions = buildStandardAudioOptions(null)
+        )
+    }
+
+    /**
+     * Deep webpage video detector: inspects meta tags (og:video, twitter:player:stream),
+     * JSON-LD contentUrl, <video>/<source> tags, escaped .m3u8/.mpd/.mp4 URLs, and <iframe> embeds.
+     */
+    private fun deepExtractFromWebpage(
+        pageUrl: String,
+        siteModule: SiteModule,
+        siteSettings: SiteSettings
+    ): MediaAnalysisResult? {
+        return runCatching {
+            val html = fetchTextUrl(pageUrl, maxBytes = 1_500_000) ?: return@runCatching null
+
+            val title = Regex("<meta[^>]+(?:property|name)=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)
+                ?: Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)?.trim()
+
+            val thumb = Regex("<meta[^>]+(?:property|name)=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)
+
+            // 1. Meta og:video / twitter:player:stream / JSON-LD contentUrl
+            val candidateUrls = linkedSetOf<String>()
+            val metaPatterns = listOf(
+                Regex("<meta[^>]+(?:property|name)=[\"']og:video(?::secure_url|:url)?[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE),
+                Regex("<meta[^>]+(?:property|name)=[\"']twitter:player:stream[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE),
+                Regex("\"contentUrl\"\\s*:\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE),
+                Regex("<(?:video|source)[^>]+src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            )
+            for (pattern in metaPatterns) {
+                pattern.findAll(html).forEach { m ->
+                    val found = decodeEscapedUrl(m.groupValues[1], pageUrl)
+                    if (found != null) candidateUrls += found
+                }
+            }
+
+            // 2. Direct & JSON-escaped media URLs (.m3u8, .mpd, .mp4, .webm, .mov)
+            val normalizedHtml = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+            val mediaRegex = Regex("https?://[^\\s\"'<>\\\\]+\\.(?:m3u8|mpd|mp4|webm|mov)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+            mediaRegex.findAll(normalizedHtml).forEach { m ->
+                candidateUrls += m.value
+            }
+
+            // Prefer HLS (.m3u8) > MP4 > MPD > WebM
+            val bestDirect = candidateUrls.firstOrNull { it.substringBefore('?').endsWith(".m3u8", true) }
+                ?: candidateUrls.firstOrNull { it.substringBefore('?').endsWith(".mp4", true) }
+                ?: candidateUrls.firstOrNull { it.substringBefore('?').endsWith(".mpd", true) }
+                ?: candidateUrls.firstOrNull { SiteRegistry.isDirectMediaUrl(it) }
+
+            if (bestDirect != null) {
+                if (bestDirect.substringBefore('?').endsWith(".m3u8", true)) {
+                    parseHlsMasterPlaylist(bestDirect, siteModule, title, thumb)?.let { return@runCatching it }
+                }
+                return@runCatching buildDirectStreamAnalysis(bestDirect, siteModule, title, thumb)
+            }
+
+            // 3. Embedded <iframe> player URLs -> re-run yt-dlp on first video-like iframe
+            val iframeRegex = Regex("<iframe[^>]+src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            val iframeUrl = iframeRegex.findAll(html)
+                .mapNotNull { decodeEscapedUrl(it.groupValues[1], pageUrl) }
+                .firstOrNull { u ->
+                    val l = u.lowercase()
+                    l.contains("youtube") || l.contains("vimeo") || l.contains("dailymotion") ||
+                        l.contains("player") || l.contains("embed") || l.contains("video") || l.contains("ok.ru")
+                }
+
+            if (iframeUrl != null && iframeUrl != pageUrl) {
+                val request = YoutubeDLRequest(iframeUrl)
+                request.addOption("--dump-single-json")
+                request.addOption("--no-playlist")
+                request.addOption("--no-warnings")
+                request.addOption("--no-check-formats")
+                request.addOption("--geo-bypass")
+                request.addOption("--no-check-certificates")
+                request.addOption("--referer", pageUrl)
+                request.addOption("--socket-timeout", "12")
+                val resp = YoutubeDL.getInstance().execute(request, "iframe_${System.nanoTime()}")
+                val payload = resp.out.trim()
+                if (payload.isNotEmpty()) {
+                    return@runCatching parseAnalysisJson(payload, iframeUrl, siteModule, siteSettings, false)
+                }
+            }
+
+            null
+        }.getOrNull()
+    }
+
+    private fun parseHlsMasterPlaylist(
+        m3u8Url: String,
+        siteModule: SiteModule,
+        overrideTitle: String?,
+        overrideThumb: String?
+    ): MediaAnalysisResult? {
+        val text = fetchTextUrl(m3u8Url, maxBytes = 256_000) ?: return null
+        if (!text.contains("#EXT-X-STREAM-INF")) return null
+
+        val lines = text.lines()
+        val options = mutableListOf<VideoFormatOption>()
+        val seenHeights = mutableSetOf<Int>()
+
+        for (i in lines.indices) {
+            val line = lines[i].trim()
+            if (!line.startsWith("#EXT-X-STREAM-INF")) continue
+            val resMatch = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line)
+            val height = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: continue
+            if (!seenHeights.add(height)) continue
+            val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            val bwLabel = bw?.let { " • ${it / 1000}kbps" }.orEmpty()
+            val label = when {
+                height >= 2160 -> "4K (${height}p)$bwLabel"
+                height >= 1440 -> "2K (${height}p)$bwLabel"
+                height >= 1080 -> "Full HD (${height}p)$bwLabel"
+                height >= 720 -> "HD (${height}p)$bwLabel"
+                else -> "${height}p$bwLabel"
+            }
+            options += VideoFormatOption(
+                formatId = "hls_${height}p",
+                label = label,
+                height = height,
+                fps = null,
+                vcodec = "hls",
+                acodec = "original",
+                ext = "mp4",
+                fileSizeBytes = null,
+                isAudioOnly = false,
+                hasEmbeddedAudio = true,
+                outputFormat = OutputFormat.MP4,
+                formatSelector = "best[height<=$height]/bestvideo[height<=$height]+bestaudio/best",
+                estimatedTotalBytes = null
+            )
+        }
+
+        if (options.isEmpty()) return null
+        return MediaAnalysisResult(
+            url = m3u8Url,
+            siteId = siteModule.id,
+            title = overrideTitle?.ifBlank { null } ?: "HLS Video",
+            uploader = SiteModule.extractHost(m3u8Url),
+            durationSeconds = null,
+            thumbnailUrl = overrideThumb,
+            isDirectStream = true,
+            videoOptions = options.sortedByDescending { it.height },
+            audioOptions = buildStandardAudioOptions(null)
+        )
+    }
+
+    private fun fetchTextUrl(rawUrl: String, maxBytes: Int): String? {
+        return runCatching {
+            val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                )
+                setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.9")
+            }
+            try {
+                if (conn.responseCode !in 200..399) return@runCatching null
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(maxBytes)
+                    var total = 0
+                    while (total < maxBytes) {
+                        val read = input.read(buffer, total, maxBytes - total)
+                        if (read <= 0) break
+                        total += read
+                    }
+                    String(buffer, 0, total, Charsets.UTF_8)
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    private fun decodeEscapedUrl(raw: String, baseUrl: String): String? {
+        val cleaned = raw.trim()
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+            .trim()
+        if (cleaned.isBlank() || cleaned.startsWith("javascript:") || cleaned.startsWith("data:")) return null
+        return runCatching {
+            when {
+                cleaned.startsWith("http://") || cleaned.startsWith("https://") -> cleaned
+                cleaned.startsWith("//") -> "https:$cleaned"
+                else -> URI(baseUrl).resolve(cleaned).toString()
+            }
+        }.getOrNull()
     }
 
     private fun parseAnalysisJson(
@@ -210,7 +504,7 @@ class YtDlpEngine(private val context: Context) {
                     ?: return@mapIndexedNotNull null
                 val entryUrl = when {
                     rawEntryUrl.startsWith("http://") || rawEntryUrl.startsWith("https://") -> rawEntryUrl
-                    siteModule.id == com.multidl.app.core.SiteId.YOUTUBE -> "https://www.youtube.com/watch?v=$rawEntryUrl"
+                    siteModule.id == SiteId.YOUTUBE -> "https://www.youtube.com/watch?v=$rawEntryUrl"
                     else -> rawEntryUrl
                 }
                 val entryDuration = obj["duration"]?.jsonPrimitive?.doubleOrNull?.roundToLong()
@@ -248,28 +542,44 @@ class YtDlpEngine(private val context: Context) {
 
         val formats = root["formats"]?.jsonArray.orEmpty().mapNotNull { it as? JsonObject }
 
-        // Find best audio size to estimate merged video+audio size accurately
+        // Find best HTTPS m4a/mp4a audio stream (true compact size & native MP4 compatibility)
         val audioCandidates = formats.filter { f ->
             val vcodec = f["vcodec"]?.jsonPrimitive?.contentOrNull ?: "none"
             val acodec = f["acodec"]?.jsonPrimitive?.contentOrNull ?: "none"
-            vcodec == "none" && acodec != "none"
+            val proto = f["protocol"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+            vcodec == "none" && acodec != "none" && !proto.startsWith("mhtml")
         }
         val bestAudioObj = audioCandidates.maxByOrNull { f ->
-            val extBonus = if (f["ext"]?.jsonPrimitive?.contentOrNull == "m4a") 1000.0 else 0.0
-            (f["abr"]?.jsonPrimitive?.doubleOrNull ?: f["tbr"]?.jsonPrimitive?.doubleOrNull ?: 0.0) + extBonus
+            val ext = f["ext"]?.jsonPrimitive?.contentOrNull?.lowercase()
+            val acodec = f["acodec"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+            val proto = f["protocol"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+            val isHttps = proto == "https" || proto == "http"
+            val hasExact = (f["filesize"]?.jsonPrimitive?.longOrNull ?: 0L) > 0L
+            val abr = f["abr"]?.jsonPrimitive?.doubleOrNull ?: f["tbr"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+            var score = abr.coerceAtMost(192.0) // Cap at 192k so we prefer clean 128k AAC over bloated streams
+            if (isHttps) score += 2000.0
+            if (hasExact) score += 500.0
+            if (ext == "m4a" || acodec.startsWith("mp4a")) score += 1000.0
+            score
         }
+        val bestAudioId = bestAudioObj?.get("format_id")?.jsonPrimitive?.contentOrNull
         val bestAudioSize = estimateSizeBytes(bestAudioObj, duration)
+        val bestAudioExact = (bestAudioObj?.get("filesize")?.jsonPrimitive?.longOrNull ?: 0L) > 0L
 
-        // Collect all distinct video heights with best stream info per height
+        // Collect all distinct video heights, preferring real HTTPS streams with compact/true sizes
         val videoByHeight = linkedMapOf<Int, JsonObject>()
         for (f in formats) {
+            val ext = f["ext"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+            if (ext == "mhtml") continue
             val vcodec = f["vcodec"]?.jsonPrimitive?.contentOrNull ?: "none"
             if (vcodec == "none") continue
             val height = f["height"]?.jsonPrimitive?.intOrNull ?: 0
             if (height <= 0) continue
 
             val existing = videoByHeight[height]
-            if (existing == null || scoreVideoFormat(f) > scoreVideoFormat(existing)) {
+            if (existing == null || scoreVideoFormat(f, duration, siteSettings.preferCompactSize) >
+                scoreVideoFormat(existing, duration, siteSettings.preferCompactSize)
+            ) {
                 videoByHeight[height] = f
             }
         }
@@ -277,17 +587,21 @@ class YtDlpEngine(private val context: Context) {
         val videoOptions = videoByHeight.entries
             .sortedByDescending { it.key }
             .map { (height, f) ->
+                val fId = f["format_id"]?.jsonPrimitive?.contentOrNull ?: "${height}p"
                 val vcodec = cleanCodec(f["vcodec"]?.jsonPrimitive?.contentOrNull)
                 val acodec = cleanCodec(f["acodec"]?.jsonPrimitive?.contentOrNull)
                 val fps = f["fps"]?.jsonPrimitive?.doubleOrNull?.toInt()
                 val hasAudio = (f["acodec"]?.jsonPrimitive?.contentOrNull ?: "none") != "none"
-                val videoBytes = estimateSizeBytes(f, duration)
+                val videoExactBytes = f["filesize"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
+                val videoBytes = videoExactBytes ?: estimateSizeBytes(f, duration)
                 val totalBytes = when {
                     videoBytes == null -> null
                     hasAudio -> videoBytes
                     bestAudioSize != null -> videoBytes + bestAudioSize
                     else -> videoBytes
                 }
+                val isExact = videoExactBytes != null && (hasAudio || bestAudioExact)
+
                 val resLabel = when {
                     height >= 2160 -> "4K (${height}p)"
                     height >= 1440 -> "2K (${height}p)"
@@ -296,31 +610,40 @@ class YtDlpEngine(private val context: Context) {
                     else -> "${height}p"
                 }
                 val fpsPart = if (fps != null && fps > 30) " • ${fps}fps" else ""
-                val selector = siteModule.buildFormatSelector(
+                val fallbackSelector = siteModule.buildFormatSelector(
                     requestedHeight = height,
                     format = OutputFormat.MP4,
-                    preferNoWatermark = siteSettings.preferNoWatermark
+                    preferNoWatermark = siteSettings.preferNoWatermark,
+                    preferCompactSize = siteSettings.preferCompactSize
                 )
 
+                // Bind the exact format_id shown in the UI so downloaded MB == displayed MB!
+                val exactSelector = when {
+                    hasAudio -> "$fId/$fallbackSelector"
+                    !bestAudioId.isNullOrBlank() -> "$fId+$bestAudioId/$fallbackSelector"
+                    else -> "$fId+bestaudio[acodec^=mp4a]/$fId+bestaudio/$fallbackSelector"
+                }
+
                 VideoFormatOption(
-                    formatId = f["format_id"]?.jsonPrimitive?.contentOrNull ?: "${height}p",
+                    formatId = fId,
                     label = "$resLabel$fpsPart",
                     height = height,
                     fps = fps,
                     vcodec = vcodec,
-                    acodec = if (hasAudio) acodec else "original",
+                    acodec = if (hasAudio) acodec else "mp4a",
                     ext = "mp4",
                     fileSizeBytes = videoBytes,
                     isAudioOnly = false,
-                    hasEmbeddedAudio = true, // Always merged with original audio by engine
+                    hasEmbeddedAudio = true,
                     outputFormat = OutputFormat.MP4,
-                    formatSelector = selector,
-                    estimatedTotalBytes = totalBytes
+                    formatSelector = exactSelector,
+                    estimatedTotalBytes = totalBytes,
+                    isExactSize = isExact
                 )
             }
             .ifEmpty { buildFallbackVideoOptions(siteModule, siteSettings) }
 
-        val audioOptions = buildStandardAudioOptions(bestAudioSize)
+        val audioOptions = buildStandardAudioOptions(bestAudioSize, bestAudioExact)
 
         return MediaAnalysisResult(
             url = url,
@@ -351,8 +674,8 @@ class YtDlpEngine(private val context: Context) {
                 label = label,
                 height = height,
                 fps = null,
-                vcodec = "h264",
-                acodec = "original",
+                vcodec = if (siteSettings.preferCompactSize) "av01/vp9" else "h264",
+                acodec = "mp4a",
                 ext = "mp4",
                 fileSizeBytes = null,
                 isAudioOnly = false,
@@ -361,14 +684,18 @@ class YtDlpEngine(private val context: Context) {
                 formatSelector = siteModule.buildFormatSelector(
                     requestedHeight = height,
                     format = OutputFormat.MP4,
-                    preferNoWatermark = siteSettings.preferNoWatermark
+                    preferNoWatermark = siteSettings.preferNoWatermark,
+                    preferCompactSize = siteSettings.preferCompactSize
                 ),
                 estimatedTotalBytes = null
             )
         }
     }
 
-    private fun buildStandardAudioOptions(bestAudioBytes: Long?): List<VideoFormatOption> {
+    private fun buildStandardAudioOptions(
+        bestAudioBytes: Long?,
+        isExact: Boolean = false
+    ): List<VideoFormatOption> {
         return listOf(
             VideoFormatOption(
                 formatId = "audio_m4a",
@@ -382,8 +709,9 @@ class YtDlpEngine(private val context: Context) {
                 isAudioOnly = true,
                 hasEmbeddedAudio = true,
                 outputFormat = OutputFormat.M4A,
-                formatSelector = "bestaudio[ext=m4a]/bestaudio/best",
-                estimatedTotalBytes = bestAudioBytes
+                formatSelector = "bestaudio[ext=m4a][protocol^=https]/bestaudio[ext=m4a]/bestaudio/best",
+                estimatedTotalBytes = bestAudioBytes,
+                isExactSize = isExact
             ),
             VideoFormatOption(
                 formatId = "audio_mp3",
@@ -397,8 +725,9 @@ class YtDlpEngine(private val context: Context) {
                 isAudioOnly = true,
                 hasEmbeddedAudio = true,
                 outputFormat = OutputFormat.MP3,
-                formatSelector = "bestaudio/best",
-                estimatedTotalBytes = bestAudioBytes?.let { (it * 1.15).toLong() }
+                formatSelector = "bestaudio[protocol^=https]/bestaudio/best",
+                estimatedTotalBytes = bestAudioBytes?.let { (it * 1.15).toLong() },
+                isExactSize = false
             )
         )
     }
@@ -418,7 +747,6 @@ class YtDlpEngine(private val context: Context) {
         ensureInitialized().getOrElse { return@withContext Result.failure(it) }
 
         if (!workDir.exists()) workDir.mkdirs()
-        // Keep partial files for resume, remove stale marker files only on completion
         val template = File(workDir, "%(title).120B [%(id)s].%(ext)s").absolutePath
         val normalizedUrl = siteModule.normalizeUrl(url)
 
@@ -440,8 +768,11 @@ class YtDlpEngine(private val context: Context) {
                 request.addOption("--restrict-filenames")
                 request.addOption("--no-playlist")
                 request.addOption("--continue")
-                request.addOption("--retries", "3")
-                request.addOption("--fragment-retries", "3")
+                request.addOption("--retries", "4")
+                request.addOption("--fragment-retries", "4")
+                request.addOption("--concurrent-fragments", "8")
+                request.addOption("--http-chunk-size", "10M")
+                request.addOption("--no-mtime")
                 request.addOption("--newline")
                 request.addOption("--no-warnings")
                 request.addOption("--geo-bypass")
@@ -449,27 +780,29 @@ class YtDlpEngine(private val context: Context) {
                 when (outputFormat) {
                     OutputFormat.MP4 -> {
                         request.addOption("-f", formatSelector.ifBlank { "bestvideo+bestaudio/best" })
-                        // Always merge video + original audio into a widely compatible MP4 container
+                        // Single-pass MP4 merge (avoids double-pass remux slowdown while keeping original audio)
                         request.addOption("--merge-output-format", "mp4")
-                        request.addOption("--remux-video", "mp4")
                     }
                     OutputFormat.M4A -> {
-                        request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                        request.addOption("-f", "bestaudio[ext=m4a][protocol^=https]/bestaudio[ext=m4a]/bestaudio/best")
                         request.addOption("-x")
                         request.addOption("--audio-format", "m4a")
                         request.addOption("--audio-quality", "0")
                     }
                     OutputFormat.MP3 -> {
-                        request.addOption("-f", "bestaudio/best")
+                        request.addOption("-f", "bestaudio[protocol^=https]/bestaudio/best")
                         request.addOption("-x")
                         request.addOption("--audio-format", "mp3")
                         request.addOption("--audio-quality", "0")
                     }
                 }
 
-                if (useAria2c && aria2cAvailable && !isDirectStream && !normalizedUrl.contains(".m3u8")) {
+                if (useAria2c && aria2cAvailable && !isDirectStream && !normalizedUrl.contains(".m3u8") && !normalizedUrl.contains(".mpd")) {
                     request.addOption("--downloader", "aria2c")
-                    request.addOption("--downloader-args", "aria2c:-x 8 -s 8 -k 1M --file-allocation=none")
+                    request.addOption(
+                        "--downloader-args",
+                        "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M --file-allocation=none --max-tries=5 --retry-wait=1"
+                    )
                 }
 
                 opts.forEach { (flag, value) ->
@@ -541,15 +874,58 @@ class YtDlpEngine(private val context: Context) {
         Result.failure(lastError ?: IllegalStateException("Download failed"))
     }
 
-    private fun scoreVideoFormat(f: JsonObject): Double {
-        val ext = f["ext"]?.jsonPrimitive?.contentOrNull?.lowercase()
+    /**
+     * Ranks candidate streams at the SAME resolution height:
+     * 1. Strongly prefers direct HTTPS with exact filesize (avoids inflated ~2x-4x m3u8 estimates).
+     * 2. When preferCompactSize = true (default), prefers efficient AV1/VP9 and SMALLER true filesize
+     *    so users get real 1080p/720p/4K at 50%-65% less storage than bloated H.264/HLS streams.
+     * 3. When preferCompactSize = false, prefers H.264 (avc1) over HTTPS for legacy devices.
+     */
+    private fun scoreVideoFormat(
+        f: JsonObject,
+        durationSeconds: Long?,
+        preferCompactSize: Boolean
+    ): Double {
+        val ext = f["ext"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
         val vcodec = f["vcodec"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+        val proto = f["protocol"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+        val isHttps = proto == "https" || proto == "http"
+        val isM3u8 = proto.contains("m3u8")
+        val exactSize = f["filesize"]?.jsonPrimitive?.longOrNull ?: 0L
+        val estBytes = estimateSizeBytes(f, durationSeconds)
         val hasAudio = (f["acodec"]?.jsonPrimitive?.contentOrNull ?: "none") != "none"
-        val tbr = f["tbr"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-        var score = tbr
-        if (ext == "mp4") score += 200.0
-        if (vcodec.startsWith("avc1") || vcodec.contains("h264")) score += 300.0
-        if (hasAudio) score += 100.0
+
+        var score = 0.0
+
+        // Direct HTTPS with exact Content-Length always beats m3u8 burst-bitrate estimates
+        if (isHttps) score += 10_000.0
+        if (exactSize > 0L) score += 4_000.0
+        if (isM3u8) score -= 8_000.0
+
+        if (preferCompactSize) {
+            // Reward efficient modern codecs (AV1 in MP4 or VP9) that cut file size by 50-65% at equal visual quality
+            when {
+                vcodec.startsWith("av01") -> score += 2_200.0
+                vcodec.startsWith("vp9") || vcodec.startsWith("vp09") -> score += 2_000.0
+                vcodec.startsWith("avc1") || vcodec.contains("h264") -> score += 800.0
+            }
+            if (ext == "mp4") score += 250.0
+            // Among streams of the same resolution, prefer smaller real size (less bloat)
+            if (estBytes != null && estBytes > 0L) {
+                val mb = estBytes / (1024.0 * 1024.0)
+                score -= mb.coerceAtMost(1500.0)
+            }
+        } else {
+            // Maximum legacy device compatibility mode: H.264 MP4 over HTTPS
+            when {
+                vcodec.startsWith("avc1") || vcodec.contains("h264") -> score += 2_500.0
+                vcodec.startsWith("vp9") || vcodec.startsWith("vp09") -> score += 1_200.0
+                vcodec.startsWith("av01") -> score += 1_000.0
+            }
+            if (ext == "mp4") score += 600.0
+            if (hasAudio) score += 150.0
+        }
+
         return score
     }
 

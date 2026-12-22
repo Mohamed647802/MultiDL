@@ -18,10 +18,14 @@ data class UiStrings(
     val batchTxtButton: String,
     val browserSnifferButton: String,
     val pasteUrlHint: String,
+    val smartSearchHint: String,
     val paste: String,
     val clear: String,
     val analyze: String,
+    val searchOrAnalyze: String,
     val analyzing: String,
+    val searching: String,
+    val searchResultsTitle: String,
     val siteSettings: String,
     val videoWithOriginalAudioTab: String,
     val audioOnlyTab: String,
@@ -33,6 +37,8 @@ data class UiStrings(
     val mergedAudioBadge: String,
     val noWatermarkLabel: String,
     val noWatermarkDesc: String,
+    val compactSizeLabel: String,
+    val compactSizeDesc: String,
     val defaultQualityLabel: String,
     val defaultFormatLabel: String,
     val bestAvailable: String,
@@ -92,7 +98,18 @@ data class UiStrings(
     val go: String,
     val siteFolderLabel: String,
     val siteSaveOverrideLabel: String,
-    val followGlobal: String
+    val followGlobal: String,
+    val pressBackAgainToExit: String,
+    val newTab: String,
+    val desktopMode: String,
+    val adBlocker: String,
+    val bookmarks: String,
+    val addBookmark: String,
+    val removeBookmark: String,
+    val copyUrl: String,
+    val copiedToast: String,
+    val scanPageVideos: String,
+    val browserSearchHint: String
 )
 
 fun stringsFor(language: AppLanguage): UiStrings {
@@ -100,7 +117,7 @@ fun stringsFor(language: AppLanguage): UiStrings {
         UiStrings(
             isArabic = true,
             appTitle = "حمّل الكل",
-            appSubtitle = "MultiDL • محرك محلي بدون سيرفر",
+            appSubtitle = "MultiDL • محرك محلي سريع بدون سيرفر",
             navSites = "المواقع",
             navBrowser = "المتصفح",
             navDownloads = "التحميلات",
@@ -110,12 +127,16 @@ fun stringsFor(language: AppLanguage): UiStrings {
             openInPlatform = "افتح الآن",
             dismiss = "إخفاء",
             batchTxtButton = "استيراد ملف .txt",
-            browserSnifferButton = "متصفح الالتقاط",
+            browserSnifferButton = "المتصفح الذكي",
             pasteUrlHint = "الصق رابط الفيديو أو قائمة التشغيل هنا...",
+            smartSearchHint = "اكتب كلمات بحث أو الصق أي رابط فيديو من أي موقع...",
             paste = "لصق",
             clear = "مسح",
             analyze = "تحليل الجودات",
+            searchOrAnalyze = "بحث / تحليل ذكي",
             analyzing = "جاري تحليل الرابط والجودات...",
+            searching = "جاري البحث عن الفيديوهات...",
+            searchResultsTitle = "نتائج البحث — اضغط على أي فيديو للتحليل والتحميل",
             siteSettings = "إعدادات المنصة",
             videoWithOriginalAudioTab = "فيديو MP4 (مع الصوت الأصلي)",
             audioOnlyTab = "صوت فقط",
@@ -124,9 +145,11 @@ fun stringsFor(language: AppLanguage): UiStrings {
             selectAll = "تحديد الكل",
             selectNone = "إلغاء الكل",
             playlistDetected = "قائمة تشغيل",
-            mergedAudioBadge = "مدمج مع الصوت الأصلي",
+            mergedAudioBadge = "مدمج مع الصوت الأصلي • حجم حقيقي ومضغوط",
             noWatermarkLabel = "تفضيل بدون علامة مائية",
             noWatermarkDesc = "يحاول اختيار النسخة النظيفة بدون شعار عند توفرها",
+            compactSizeLabel = "حجم أصغر ذكي (AV1 / VP9)",
+            compactSizeDesc = "يقلل مساحة الفيديو 50-65% بنفس الدقة الحقيقية (أوقفه فقط لو جهازك قديم وتحتاج H.264)",
             defaultQualityLabel = "الجودة الافتراضية",
             defaultFormatLabel = "الصيغة الافتراضية",
             bestAvailable = "أعلى جودة متاحة",
@@ -173,26 +196,37 @@ fun stringsFor(language: AppLanguage): UiStrings {
             updatingEngine = "جاري التحديث...",
             settingsQueueSection = "إدارة التحميلات والسرعة",
             concurrentDownloadsLabel = "عدد التحميلات المتزامنة",
-            aria2cLabel = "تسريع التحميل المتعدد (aria2c)",
-            aria2cDesc = "يستخدم اتصالات متوازية لرفع سرعة التحميل ودعم الاستكمال",
+            aria2cLabel = "تسريع التحميل المتعدد (aria2c • 16 اتصال)",
+            aria2cDesc = "يستخدم 16 اتصالاً متوازياً و8 أجزاء متزامنة لأقصى سرعة تحميل",
             autoRetryLabel = "محاولات الإعادة التلقائية عند الانقطاع",
             clipboardToggleLabel = "اكتشاف الروابط تلقائياً من الحافظة",
             perSiteOverrideSection = "تخصيص سريع لكل منصة",
             nonDrmNotice = "يدعم التطبيق الفيديوهات العامة وغير المحمية بـ DRM فقط ولا يتجاوز المحتوى المدفوع.",
-            browserHint = "افتح أي صفحة عامة وسيتم التقاط روابط الفيديو المباشرة (MP4 / M3U8 / WebM)",
-            capturedStreams = "الروابط الملتقطة",
-            noCapturedStreams = "تصفح صفحة بها فيديو ليظهر هنا تلقائياً",
-            sendToDownloader = "إرسال للتحميل",
+            browserHint = "التقاط تلقائي للفيديو (MP4 / M3U8 / MPD / WebM)",
+            capturedStreams = "الفيديوهات الملتقطة",
+            noCapturedStreams = "شغّل الفيديو في الصفحة أو اضغط فحص لالتقاطه تلقائياً",
+            sendToDownloader = "تحميل",
             go = "انتقال",
             siteFolderLabel = "مجلد خاص بهذه المنصة",
             siteSaveOverrideLabel = "سلوك الحفظ لهذه المنصة",
-            followGlobal = "حسب الإعداد العام"
+            followGlobal = "حسب الإعداد العام",
+            pressBackAgainToExit = "اضغط رجوع مرة أخرى للخروج",
+            newTab = "صفحة جديدة",
+            desktopMode = "وضع الكمبيوتر",
+            adBlocker = "مانع الإعلانات",
+            bookmarks = "المفضلة",
+            addBookmark = "حفظ بالمفضلة",
+            removeBookmark = "إزالة من المفضلة",
+            copyUrl = "نسخ الرابط",
+            copiedToast = "تم نسخ الرابط",
+            scanPageVideos = "فحص الصفحة",
+            browserSearchHint = "ابحث أو أدخل عنوان موقع..."
         )
     } else {
         UiStrings(
             isArabic = false,
             appTitle = "MultiDL",
-            appSubtitle = "On-device engine • No server",
+            appSubtitle = "Fast on-device engine • No server",
             navSites = "Sites",
             navBrowser = "Browser",
             navDownloads = "Downloads",
@@ -202,12 +236,16 @@ fun stringsFor(language: AppLanguage): UiStrings {
             openInPlatform = "Open",
             dismiss = "Dismiss",
             batchTxtButton = "Import .txt batch",
-            browserSnifferButton = "Browser Sniffer",
+            browserSnifferButton = "Smart Browser",
             pasteUrlHint = "Paste a video or playlist URL here...",
+            smartSearchHint = "Type search keywords or paste any video URL...",
             paste = "Paste",
             clear = "Clear",
             analyze = "Analyze Qualities",
+            searchOrAnalyze = "Smart Search / Analyze",
             analyzing = "Analyzing link and formats...",
+            searching = "Searching videos...",
+            searchResultsTitle = "Search Results — tap any video to analyze",
             siteSettings = "Site Settings",
             videoWithOriginalAudioTab = "Video MP4 (Original Audio)",
             audioOnlyTab = "Audio Only",
@@ -216,9 +254,11 @@ fun stringsFor(language: AppLanguage): UiStrings {
             selectAll = "Select All",
             selectNone = "None",
             playlistDetected = "Playlist",
-            mergedAudioBadge = "Merged with original audio",
+            mergedAudioBadge = "Merged with original audio • True compact size",
             noWatermarkLabel = "Prefer watermark-free",
             noWatermarkDesc = "Picks clean stream without watermark when available",
+            compactSizeLabel = "Smart Compact Size (AV1 / VP9)",
+            compactSizeDesc = "Cuts file size by 50–65% at the exact same resolution (turn off only for legacy H.264)",
             defaultQualityLabel = "Default quality",
             defaultFormatLabel = "Default format",
             bestAvailable = "Best available",
@@ -265,33 +305,45 @@ fun stringsFor(language: AppLanguage): UiStrings {
             updatingEngine = "Updating...",
             settingsQueueSection = "Queue & Speed",
             concurrentDownloadsLabel = "Max concurrent downloads",
-            aria2cLabel = "Multi-connection accelerator (aria2c)",
-            aria2cDesc = "Uses parallel connections for faster speed and resume",
+            aria2cLabel = "Multi-connection accelerator (aria2c • 16x)",
+            aria2cDesc = "Uses 16 parallel connections & 8 concurrent fragments for max speed",
             autoRetryLabel = "Auto-retry attempts on disconnect",
             clipboardToggleLabel = "Auto-detect URLs from clipboard",
             perSiteOverrideSection = "Quick Per-Site Settings",
             nonDrmNotice = "Supports public, non-DRM videos only and does not bypass paid or protected streams.",
-            browserHint = "Browse any public page to capture direct non-DRM streams (MP4 / M3U8 / WebM)",
-            capturedStreams = "Captured Streams",
-            noCapturedStreams = "Browse a page with a video to capture it here",
-            sendToDownloader = "Send to Downloader",
+            browserHint = "Auto-captures public video streams (MP4 / M3U8 / MPD / WebM)",
+            capturedStreams = "Captured Videos",
+            noCapturedStreams = "Play a video on the page or tap Scan to capture it",
+            sendToDownloader = "Download",
             go = "Go",
             siteFolderLabel = "Dedicated folder for this site",
             siteSaveOverrideLabel = "Save mode for this site",
-            followGlobal = "Follow global setting"
+            followGlobal = "Follow global setting",
+            pressBackAgainToExit = "Press back again to exit",
+            newTab = "New Tab",
+            desktopMode = "Desktop Mode",
+            adBlocker = "Ad Blocker",
+            bookmarks = "Bookmarks",
+            addBookmark = "Bookmark",
+            removeBookmark = "Remove Bookmark",
+            copyUrl = "Copy URL",
+            copiedToast = "URL copied",
+            scanPageVideos = "Scan Page",
+            browserSearchHint = "Search or enter website URL..."
         )
     }
 }
 
-fun formatBytes(bytes: Long?): String {
+fun formatBytes(bytes: Long?, isExact: Boolean = true): String {
     if (bytes == null || bytes <= 0L) return "—"
+    val prefix = if (isExact) "" else "~"
     val kb = bytes / 1024.0
     val mb = kb / 1024.0
     val gb = mb / 1024.0
     return when {
-        gb >= 1.0 -> String.format(Locale.US, "%.2f GB", gb)
-        mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
-        else -> String.format(Locale.US, "%.0f KB", kb)
+        gb >= 1.0 -> "$prefix${String.format(Locale.US, "%.2f GB", gb)}"
+        mb >= 1.0 -> "$prefix${String.format(Locale.US, "%.1f MB", mb)}"
+        else -> "$prefix${String.format(Locale.US, "%.0f KB", kb)}"
     }
 }
 
