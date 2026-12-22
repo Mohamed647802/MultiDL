@@ -23,7 +23,8 @@ object YouTubeModule : SiteModule {
 
     override fun buildBaseOptions(settings: SiteSettings): List<Pair<String, String>> = listOf(
         "--geo-bypass" to "",
-        "--no-check-certificates" to ""
+        "--no-check-certificates" to "",
+        "--extractor-args" to "youtube:skip=hls,translated_subs"
     )
 
     override fun buildFormatSelector(

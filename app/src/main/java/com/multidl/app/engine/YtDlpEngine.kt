@@ -33,6 +33,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
 
 data class DownloadProgressUpdate(
@@ -40,6 +41,11 @@ data class DownloadProgressUpdate(
     val etaSeconds: Long,
     val speedText: String,
     val isMerging: Boolean
+)
+
+private data class CachedAnalysis(
+    val result: MediaAnalysisResult,
+    val cachedAtMillis: Long
 )
 
 class YtDlpEngine(private val context: Context) {
@@ -51,9 +57,11 @@ class YtDlpEngine(private val context: Context) {
     @Volatile
     private var aria2cAvailable = false
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val analysisCache = ConcurrentHashMap<String, CachedAnalysis>()
 
     companion object {
         private const val BUNDLED_YTDLP_MARKER = "yt-dlp.bundled_20261212"
+        private const val CACHE_TTL_MS = 5 * 60 * 1000L
     }
 
     suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
@@ -119,18 +127,22 @@ class YtDlpEngine(private val context: Context) {
         }
     }
 
-    /** Smart keyword search (ytsearch10) for the Universal / Smart Search tab. */
+    /** Smart keyword search: uses pure-Kotlin InnerTube (~300ms) first, falls back to yt-dlp. */
     suspend fun searchVideos(query: String): Result<List<SearchResultItem>> = withContext(Dispatchers.IO) {
+        val cleanQuery = query.trim()
+        FastNativeExtractor.searchYouTubeFast(cleanQuery)?.let { fastItems ->
+            return@withContext Result.success(fastItems)
+        }
+
         ensureInitialized().getOrElse { return@withContext Result.failure(it) }
         runCatching {
-            val cleanQuery = query.trim()
             val request = YoutubeDLRequest("ytsearch10:$cleanQuery")
             request.addOption("--dump-single-json")
             request.addOption("--flat-playlist")
             request.addOption("--no-warnings")
             request.addOption("--geo-bypass")
             request.addOption("--no-check-certificates")
-            request.addOption("--socket-timeout", "15")
+            request.addOption("--socket-timeout", "10")
 
             val response = YoutubeDL.getInstance().execute(request, "search_${System.nanoTime()}")
             val payload = response.out.trim()
@@ -171,8 +183,6 @@ class YtDlpEngine(private val context: Context) {
         siteModule: SiteModule,
         siteSettings: SiteSettings
     ): Result<MediaAnalysisResult> = withContext(Dispatchers.IO) {
-        ensureInitialized().getOrElse { return@withContext Result.failure(it) }
-
         // Smart auto-upgrade when user pastes a known platform link inside Generic
         val effectiveModule = if (siteModule.id == SiteId.GENERIC) {
             SiteRegistry.detectForUrl(rawUrl)
@@ -181,7 +191,39 @@ class YtDlpEngine(private val context: Context) {
         }
 
         val url = effectiveModule.normalizeUrl(rawUrl)
+        val cacheKey = "${url}|${siteSettings.preferCompactSize}|${siteSettings.preferNoWatermark}"
+        val now = System.currentTimeMillis()
+        analysisCache[cacheKey]?.let { cached ->
+            if (now - cached.cachedAtMillis < CACHE_TTL_MS) {
+                return@withContext Result.success(cached.result)
+            }
+        }
+
         val isDirect = SiteRegistry.isDirectMediaUrl(url)
+
+        // FAST PATHS (Pure Kotlin, ~150-500ms, ZERO Python/yt-dlp startup overhead!)
+        val fastResult: MediaAnalysisResult? = when {
+            effectiveModule.id == SiteId.YOUTUBE ->
+                FastNativeExtractor.analyzeYouTubeFast(url, effectiveModule, siteSettings)
+            isDirect && url.substringBefore('?').lowercase().endsWith(".m3u8") ->
+                parseHlsMasterPlaylist(url, effectiveModule, null, null)
+            isDirect ->
+                FastNativeExtractor.analyzeDirectMediaFast(url, effectiveModule)
+            effectiveModule.id == SiteId.TWITCH_VIMEO_DAILYMOTION ->
+                FastNativeExtractor.analyzeDailymotionFast(url, effectiveModule)
+            effectiveModule.id == SiteId.REDDIT_PINTEREST ->
+                FastNativeExtractor.analyzeRedditFast(url, effectiveModule)
+            else -> null
+        }
+
+        if (fastResult != null) {
+            analysisCache[cacheKey] = CachedAnalysis(fastResult, now)
+            return@withContext Result.success(fastResult)
+        }
+
+        // Standard yt-dlp path (pre-warmed on app startup for fast execution across all other sites)
+        ensureInitialized().getOrElse { return@withContext Result.failure(it) }
+
         val likelyPlaylist = SiteRegistry.isLikelyPlaylistUrl(url)
 
         val optionAttempts = mutableListOf<List<Pair<String, String>>>()
@@ -203,8 +245,10 @@ class YtDlpEngine(private val context: Context) {
                 }
                 request.addOption("--no-warnings")
                 request.addOption("--no-check-formats")
+                request.addOption("--no-write-subs")
+                request.addOption("--no-write-auto-subs")
                 request.addOption("--geo-bypass")
-                request.addOption("--socket-timeout", "15")
+                request.addOption("--socket-timeout", "10")
                 opts.forEach { (flag, value) ->
                     if (value.isEmpty()) request.addOption(flag) else request.addOption(flag, value)
                 }
@@ -218,6 +262,7 @@ class YtDlpEngine(private val context: Context) {
             }
 
             if (attempt.isSuccess) {
+                attempt.getOrNull()?.let { analysisCache[cacheKey] = CachedAnalysis(it, System.currentTimeMillis()) }
                 return@withContext attempt
             } else {
                 lastError = attempt.exceptionOrNull()
@@ -232,14 +277,20 @@ class YtDlpEngine(private val context: Context) {
             } else {
                 null
             }
-            if (hlsResult != null) return@withContext Result.success(hlsResult)
+            if (hlsResult != null) {
+                analysisCache[cacheKey] = CachedAnalysis(hlsResult, System.currentTimeMillis())
+                return@withContext Result.success(hlsResult)
+            }
 
-            return@withContext Result.success(buildDirectStreamAnalysis(url, effectiveModule, null, null))
+            val directRes = buildDirectStreamAnalysis(url, effectiveModule, null, null)
+            analysisCache[cacheKey] = CachedAnalysis(directRes, System.currentTimeMillis())
+            return@withContext Result.success(directRes)
         }
 
         // Fallback 2: Smart HTML/DOM Deep Video Extractor for any website not natively handled by yt-dlp
         val deepResult = deepExtractFromWebpage(url, effectiveModule, siteSettings)
         if (deepResult != null) {
+            analysisCache[cacheKey] = CachedAnalysis(deepResult, System.currentTimeMillis())
             return@withContext Result.success(deepResult)
         }
 
