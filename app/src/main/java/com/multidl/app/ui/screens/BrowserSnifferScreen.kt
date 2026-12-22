@@ -826,7 +826,6 @@ private fun createConfiguredWebView(
     return WebView(context).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.databaseEnabled = true
         settings.mediaPlaybackRequiresUserGesture = true
         settings.builtInZoomControls = true
         settings.displayZoomControls = false

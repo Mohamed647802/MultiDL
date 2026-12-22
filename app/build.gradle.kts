@@ -13,21 +13,17 @@ android {
         applicationId = "com.multidl.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.0.6"
-
-        // Universal APK: supports old & modern phones and emulators
-        ndk {
-            abiFilters.addAll(listOf("x86", "x86_64", "armeabi-v7a", "arm64-v8a"))
-        }
+        versionCode = 7
+        versionName = "1.0.7"
 
         resourceConfigurations.addAll(listOf("ar", "en"))
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // Enable R8 code & resource shrinking to cut ~10 MB of unused DEX/icons
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -64,14 +60,20 @@ android {
             excludes += setOf(
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "/META-INF/DEPENDENCIES",
-                "/META-INF/INDEX.LIST"
+                "/META-INF/INDEX.LIST",
+                "/META-INF/*.kotlin_module",
+                "DebugProbesKt.bin"
             )
         }
     }
 
+    // Build slim per-ABI APKs (~58 MB arm64-v8a, ~51 MB armeabi-v7a) instead of a 222 MB fat APK
     splits {
         abi {
-            isEnable = false
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
         }
     }
 }
