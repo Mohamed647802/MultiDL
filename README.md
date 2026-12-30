@@ -13,13 +13,17 @@
 - **مكان الحفظ:** يسألك في كل مرة افتراضياً (مع اقتراح آخر مجلد مستخدم) + خيار التعيين التلقائي + إعداد منفصل (SAF وMediaStore Downloads).
 - **واجهة ثنائية اللغة:** عربية (**RTL**) افتراضياً مع التبديل للإنجليزية (**LTR**)، وتحديث يدوي فقط لـ `yt-dlp` من الإعدادات.
 
+## البناء التلقائي عبر السحابة (GitHub Actions)
+أي تعديل يُرفع إلى فرع `main` (أو Tag يبدأ بـ `v`) يُبنى تلقائياً عبر [`.github/workflows/build-android-apk.yml`](.github/workflows/build-android-apk.yml) وتُرفق نسختا `MultiDL-vX.Y.Z-arm64-v8a.apk` و`MultiDL-vX.Y.Z-armeabi-v7a.apk` مباشرة داخل صفحة **Releases** على GitHub بدون الحاجة لكمبيوتر أو Android Studio.
+> **ملاحظة:** عند تعديل الكود (مثلاً عبر Gemini)، ارفع رقمي `versionCode` و`versionName` في `app/build.gradle.kts` ليُنشئ GitHub Release جديداً تلقائياً.
+
 ## البناء محلياً
 ```bash
-gradle :app:assembleRelease
+./gradlew :app:assembleRelease
 ```
-الناتج: `app/build/outputs/apk/release/app-release.apk`
+الناتج: `app/build/outputs/apk/release/app-arm64-v8a-release.apk` و`app-armeabi-v7a-release.apk`.
 
-للتفاصيل التقنية الكاملة وسجل الإصدارات (`v1.0.0` → `v1.0.6`)، راجع [HANDOFF.md](HANDOFF.md).
+للتفاصيل التقنية الكاملة وسجل الإصدارات (`v1.0.0` → `v1.0.9`)، راجع [HANDOFF.md](HANDOFF.md).
 
 ## حدود الاستخدام
 يدعم التطبيق الفيديوهات العامة وغير المحمية بـ DRM فقط، ولا يتجاوز أنظمة الحماية أو المحتوى المدفوع.

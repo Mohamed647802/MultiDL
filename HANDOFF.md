@@ -144,6 +144,8 @@
 
 ## 5. Exact Stopping Point
 - Everything for **`v1.0.9`** is **complete, compiled, verified, uploaded to Google Drive (`59 MB` arm64 + `52 MB` armv7), and pushed/released on GitHub** (`Mohamed647802/MultiDL`, branch `main`, tag `v1.0.9`).
+- **Automated Cloud Builder (Live):** Added Gradle 8.8 wrapper (`gradlew`, `gradlew.bat`, `gradle/wrapper/*`) and `.github/workflows/build-android-apk.yml` on `ubuntu-latest`. Pushing to `main`, pushing a `v*` tag, or triggering `workflow_dispatch` automatically compiles both slim release APKs (`MultiDL-v<VERSION>-arm64-v8a.apk` and `MultiDL-v<VERSION>-armeabi-v7a.apk`), uploads Actions Artifacts (90 days), and attaches both APKs directly to GitHub Release `v<VERSION>`.
+- **For Gemini / Next AI (How to Trigger a New Android Release):** Always bump **both** `versionCode` and `versionName` in `app/build.gradle.kts` when making updates, then upload/commit changed files to `main` (or push tag `vX.Y.Z`). GitHub Actions automatically builds and attaches the updated APKs to GitHub Releases. If secret `ANDROID_DEBUG_KEYSTORE_B64` is configured, builds share the exact same signing cert (`c5ba33ac...c1a`) for seamless in-place upgrades.
 - Also answered the user's iOS `SideStore` question: Apple removed `LocalDevVPN` from the App Store (~Dec 10, 2026); the official free replacement is **WireGuard** (`https://apps.apple.com/app/wireguard/id1441195209`) paired with SideStore's built-in WireGuard proxy mode, or **Sideloadly** (`https://sideloadly.io`) from PC.
 - Waiting for the user to install `MultiDL-v1.0.9-arm64-v8a.apk` and confirm downloads work smoothly with zero crashes!
 
@@ -152,21 +154,21 @@
 ## 6. Next Steps / On-Device Testing Checklist & Future Backlog
 
 ### Immediate On-Device Testing Checklist (for User)
-1. Uninstall `v1.0.5` once, then install `MultiDL-v1.0.6-universal.apk` (verify App Info shows **`1.0.6`**).
+1. Install `MultiDL-v1.0.9-arm64-v8a.apk` directly over `v1.0.6`–`v1.0.8` (or uninstall `v1.0.5` once first; verify App Info shows **`1.0.9`**).
 2. **Back Button Test:** Open a Site → Analyze a video → open Browser → navigate 2 pages → open Bookmarks/Captured drawer → press Android Back repeatedly; confirm it steps back cleanly one step at a time and only exits on Home after pressing Back twice within 2 seconds.
 3. **YouTube Size & Quality Test:** Analyze a 1080p/4K video → verify displayed MBs are realistic and compact (e.g., ~8–10 MB/min at 1080p instead of 25–35 MB/min) → download & play in Gallery/VLC to confirm smooth playback and audio sync. (If an older phone struggles with `AV1` hardware decode, test toggling OFF "حجم أصغر ذكي (AV1 / VP9)" inside YouTube Settings to switch to `H.264`.)
 4. **Smart Search & Generic Sites Test:**
    - Open **"البحث العام / أي موقع"** → type Arabic or English keywords (no URL) → verify thumbnail search results appear and 1-tap opens quality analysis.
    - Paste a direct `.mp4` / `.m3u8` URL or a custom webpage embedding a video → verify deep extractor detects and downloads it.
-5. **Speed Test:** Download from YouTube, TikTok, Instagram, and an HLS/M3U8 stream → verify faster analysis and faster multi-connection (`aria2c` 16x + 8 concurrent fragments) downloads.
+5. **Speed & Crash-Free Download Test:** Download from YouTube, TikTok, Instagram, and an HLS/M3U8 stream → verify sub-second analysis, zero crash on Download press, and fast multi-connection (`aria2c` 16x + 8 concurrent fragments) downloads.
 6. **Smart Multi-Tab Browser Test:**
    - Open 2–3 tabs via `+` in the top tab strip, switch between them, close one with `×`.
    - Force-close the app completely and reopen → open Browser tab → verify your exact last tabs & last visited page are restored automatically.
    - Test Desktop Mode, Ad Blocker, Bookmarks, and the Radar "Scan Page" video capture button.
 
-### Optional Future Enhancements (`v1.0.7+` Backlog)
+### Optional Future Enhancements (`v1.0.10+` Backlog)
 - **Codec Preference Refinement:** If any user device has issues playing `av01` in stock Gallery, offer a 3-way codec picker in YouTube settings: `VP9 (Compact + Universal Android HW Decode)` / `AV1 (Smallest)` / `H.264 (Legacy)`.
 - **Browser Enhancements:** Long-press link → "Open in new tab", download manager interception (`setDownloadListener`) for direct `.apk`/`.mp4` browser links, private/incognito tab mode, clear browsing cache/cookies button.
-- **GitHub Actions CI/CD Workflow:** Add `.github/workflows/build-apk.yml` so GitHub Actions builds and attaches `MultiDL-vX.Y.Z-universal.apk` (and optional smaller `arm64-v8a` APK ~70 MB) directly to GitHub Releases on every tag push (working around the remote VM's `uploads.github.com` 401 proxy limitation).
+- ~~**GitHub Actions CI/CD Workflow:**~~ **DONE ✅** (`.github/workflows/build-android-apk.yml` + Gradle 8.8 wrapper builds & attaches `arm64-v8a` and `armeabi-v7a` APKs directly to GitHub Releases on every push/tag/dispatch).
 - **Cleanup Minor Warnings:** Remove deprecated `settings.databaseEnabled = true` in `BrowserSnifferScreen.kt:829` and optionally move `extractNativeLibs` solely to `packaging.jniLibs.useLegacyPackaging = true`.
 - **Production Signing:** Generate & securely store a dedicated release keystore if planning public distribution.
