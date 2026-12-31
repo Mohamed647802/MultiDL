@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Build
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -14,8 +16,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,16 +37,19 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Brightness6
-import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
-import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
@@ -66,6 +71,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,31 +83,45 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.multidl.app.MainActivity
 import com.multidl.app.core.DownloadTask
+import com.multidl.app.core.PlayerSettings
 import com.multidl.app.data.PlayerPositionStore
 import com.multidl.app.ui.components.UiStrings
+import com.multidl.app.ui.components.formatBytes
 import com.multidl.app.ui.theme.AppBorder
 import com.multidl.app.ui.theme.AppDanger
 import com.multidl.app.ui.theme.AppPrimary
@@ -110,22 +130,68 @@ import com.multidl.app.ui.theme.AppSurface
 import com.multidl.app.ui.theme.AppSurfaceElevated
 import com.multidl.app.ui.theme.AppTextPrimary
 import com.multidl.app.ui.theme.AppTextSecondary
+import com.multidl.app.ui.theme.AppWarning
 import kotlinx.coroutines.delay
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
+
+private enum class GestureDragMode {
+    NONE,
+    UNDECIDED,
+    BRIGHTNESS,
+    VOLUME,
+    HORIZONTAL_SEEK
+}
 
 @OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayerScreen(
     initialTask: DownloadTask,
     playlist: List<DownloadTask>,
+    playerSettings: PlayerSettings,
     strings: UiStrings,
+    onClose: () -> Unit,
+    onOpenExternal: (DownloadTask) -> Unit,
+    onShare: (DownloadTask) -> Unit
+) {
+    val playerLayoutDirection = if (playerSettings.forceLtrPlayerLayout) {
+        LayoutDirection.Ltr
+    } else {
+        LocalLayoutDirection.current
+    }
+    val useEnglishPlayerUi = playerSettings.forceLtrPlayerLayout || !strings.isArabic
+
+    CompositionLocalProvider(LocalLayoutDirection provides playerLayoutDirection) {
+        VideoPlayerContent(
+            initialTask = initialTask,
+            playlist = playlist,
+            playerSettings = playerSettings,
+            useEnglishUi = useEnglishPlayerUi,
+            onClose = onClose,
+            onOpenExternal = onOpenExternal,
+            onShare = onShare
+        )
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun VideoPlayerContent(
+    initialTask: DownloadTask,
+    playlist: List<DownloadTask>,
+    playerSettings: PlayerSettings,
+    useEnglishUi: Boolean,
     onClose: () -> Unit,
     onOpenExternal: (DownloadTask) -> Unit,
     onShare: (DownloadTask) -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val mainActivity = context as? MainActivity
+    val lifecycleOwner = context as? LifecycleOwner
+    val isInPipMode = mainActivity?.isInPipModeState?.value == true
+
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
@@ -145,26 +211,68 @@ fun VideoPlayerScreen(
     var isSeeking by remember { mutableStateOf(false) }
     var seekSliderMs by remember { mutableFloatStateOf(0f) }
 
+    // Container & real rendered video dimensions for strict video-frame gesture bounds
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var videoWidth by remember { mutableIntStateOf(0) }
+    var videoHeight by remember { mutableIntStateOf(0) }
+    var videoPixelRatio by remember { mutableFloatStateOf(1f) }
+    var autoRotatedForTaskId by remember { mutableStateOf<String?>(null) }
+
     var controlsVisible by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(false) }
     var repeatOne by remember { mutableStateOf(false) }
-    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
-    var resizeModeIndex by remember { mutableIntStateOf(0) } // 0=Fit, 1=Zoom, 2=Fill
+    var playbackSpeed by remember(playerSettings.defaultPlaybackSpeed) {
+        mutableFloatStateOf(playerSettings.defaultPlaybackSpeed.coerceIn(0.25f, 3.0f))
+    }
+    var isLongPressBoosting by remember { mutableStateOf(false) }
+    var resizeModeIndex by remember(playerSettings.defaultResizeMode) {
+        mutableIntStateOf(playerSettings.defaultResizeMode.coerceIn(0, 2))
+    }
+    var audioBoostPercent by remember(playerSettings.defaultAudioBoostPercent) {
+        mutableIntStateOf(playerSettings.defaultAudioBoostPercent.coerceIn(100, 200))
+    }
+    var loopStartMs by remember(currentTask.id) { mutableStateOf<Long?>(null) }
+    var loopEndMs by remember(currentTask.id) { mutableStateOf<Long?>(null) }
     var playerError by remember { mutableStateOf<String?>(null) }
 
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showSleepDialog by remember { mutableStateOf(false) }
+    var showBoostDialog by remember { mutableStateOf(false) }
+    var showInfoDialog by remember { mutableStateOf(false) }
     var sleepRemainingSec by remember { mutableLongStateOf(0L) }
 
     var hudLabel by remember { mutableStateOf<String?>(null) }
     var hudIconType by remember { mutableStateOf("info") }
     var hudTrigger by remember { mutableLongStateOf(0L) }
 
+    var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
+
     fun showHud(label: String, type: String = "info") {
         hudLabel = label
         hudIconType = type
         hudTrigger = System.currentTimeMillis()
+    }
+
+    val seekStepSec = playerSettings.seekStepSeconds.coerceIn(3, 60)
+    val seekStepMs = seekStepSec * 1000L
+
+    val videoRect = remember(containerSize, videoWidth, videoHeight, videoPixelRatio, resizeModeIndex, isAudioOnly) {
+        computeVideoRect(
+            containerWidth = containerSize.width.toFloat(),
+            containerHeight = containerSize.height.toFloat(),
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            pixelRatio = videoPixelRatio,
+            resizeModeIndex = resizeModeIndex,
+            isAudioOnly = isAudioOnly
+        )
+    }
+
+    fun isInsideGestureZone(offset: Offset): Boolean {
+        if (!playerSettings.gesturesOnlyInVideoArea || isAudioOnly) return true
+        if (videoRect.isEmpty) return true
+        return videoRect.contains(offset)
     }
 
     val resizeMode = when (resizeModeIndex) {
@@ -173,9 +281,9 @@ fun VideoPlayerScreen(
         else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
     }
     val resizeLabel = when (resizeModeIndex) {
-        1 -> if (strings.isArabic) "ملء الشاشة (Zoom)" else "Zoom"
-        2 -> if (strings.isArabic) "تمديد (Stretch)" else "Stretch"
-        else -> if (strings.isArabic) "ملائمة (Fit)" else "Fit"
+        1 -> if (useEnglishUi) "Zoom" else "ملء الشاشة (Zoom)"
+        2 -> if (useEnglishUi) "Stretch" else "تمديد (Stretch)"
+        else -> if (useEnglishUi) "Fit" else "ملائمة (Fit)"
     }
 
     val exoPlayer = remember(context) {
@@ -184,10 +292,22 @@ fun VideoPlayerScreen(
         }
     }
 
-    fun resolveTaskUri(task: DownloadTask): Uri? {
-        if (!task.outputFileUri.isNullOrBlank()) {
-            return Uri.parse(task.outputFileUri)
+    fun applyAudioBoost(sessionId: Int, percent: Int) {
+        runCatching {
+            if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
+            if (percent <= 100) {
+                loudnessEnhancer?.enabled = false
+                return
+            }
+            val enhancer = loudnessEnhancer ?: LoudnessEnhancer(sessionId).also { loudnessEnhancer = it }
+            val gainMb = ((percent - 100) * 12).coerceIn(0, 1500)
+            enhancer.setTargetGain(gainMb)
+            enhancer.enabled = true
         }
+    }
+
+    fun resolveTaskUri(task: DownloadTask): Uri? {
+        if (!task.outputFileUri.isNullOrBlank()) return Uri.parse(task.outputFileUri)
         if (!task.outputFilePath.isNullOrBlank()) {
             val f = File(task.outputFilePath)
             if (f.exists()) return Uri.fromFile(f)
@@ -195,61 +315,119 @@ fun VideoPlayerScreen(
         return null
     }
 
+    fun switchTrack(newIndex: Int) {
+        if (newIndex !in safePlaylist.indices || newIndex == currentIndex) return
+        if (playerSettings.rememberPlaybackPosition) {
+            PlayerPositionStore.savePosition(context, currentTask.id, exoPlayer.currentPosition, exoPlayer.duration)
+        }
+        currentIndex = newIndex
+    }
+
     fun loadTaskIntoPlayer(task: DownloadTask) {
         playerError = null
+        loopStartMs = null
+        loopEndMs = null
         val uri = resolveTaskUri(task)
         if (uri == null) {
-            playerError = if (strings.isArabic) "الملف غير موجود على الجهاز" else "File not found on device"
+            playerError = if (useEnglishUi) "File not found on device" else "الملف غير موجود على الجهاز"
             return
         }
-        val savedPos = PlayerPositionStore.getPosition(context, task.id)
+        val savedPos = if (playerSettings.rememberPlaybackPosition) {
+            PlayerPositionStore.getPosition(context, task.id)
+        } else 0L
+
         exoPlayer.stop()
         exoPlayer.setMediaItem(MediaItem.fromUri(uri))
         exoPlayer.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
         exoPlayer.prepare()
-        if (savedPos > 0L) {
-            exoPlayer.seekTo(savedPos)
-        }
+        if (savedPos > 0L) exoPlayer.seekTo(savedPos)
         exoPlayer.playWhenReady = true
     }
 
+    // Immersive fullscreen & clean teardown
     DisposableEffect(activity) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
-            runCatching {
-                PlayerPositionStore.savePosition(
-                    context,
-                    currentTask.id,
-                    exoPlayer.currentPosition,
-                    exoPlayer.duration
-                )
+            mainActivity?.isPlayerActivelyPlaying = false
+            if (playerSettings.rememberPlaybackPosition) {
+                runCatching {
+                    PlayerPositionStore.savePosition(
+                        context,
+                        currentTask.id,
+                        exoPlayer.currentPosition,
+                        exoPlayer.duration
+                    )
+                }
             }
+            runCatching { loudnessEnhancer?.release() }
             exoPlayer.release()
             controller?.show(WindowInsetsCompat.Type.systemBars())
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
-    DisposableEffect(exoPlayer) {
+    // Lifecycle awareness for Background Audio vs Pause on minimize (respects PiP)
+    DisposableEffect(lifecycleOwner, playerSettings.backgroundAudioPlayback) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                val currentlyInPip = mainActivity?.isInPipModeState?.value == true
+                if (!currentlyInPip && !playerSettings.backgroundAudioPlayback) {
+                    exoPlayer.pause()
+                }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+
+    // ExoPlayer listener (playback state, video size, auto-next, audio boost session)
+    DisposableEffect(exoPlayer, currentIndex, safePlaylist.size, playerSettings.autoPlayNext, repeatOne) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                mainActivity?.isPlayerActivelyPlaying = playing
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = (playbackState == Player.STATE_BUFFERING)
                 if (playbackState == Player.STATE_READY) {
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    applyAudioBoost(exoPlayer.audioSessionId, audioBoostPercent)
+                }
+                if (playbackState == Player.STATE_ENDED && !repeatOne && playerSettings.autoPlayNext) {
+                    if (currentIndex < safePlaylist.lastIndex) {
+                        switchTrack(currentIndex + 1)
+                    }
+                }
+            }
+
+            override fun onVideoSizeChanged(size: VideoSize) {
+                if (size.width > 0 && size.height > 0) {
+                    videoWidth = size.width
+                    videoHeight = size.height
+                    videoPixelRatio = size.pixelWidthHeightRatio
+                    mainActivity?.lastVideoAspectWidth = size.width
+                    mainActivity?.lastVideoAspectHeight = size.height
+
+                    if (playerSettings.autoLandscapeWideVideos &&
+                        autoRotatedForTaskId != currentTask.id &&
+                        size.width > size.height &&
+                        !isInPipMode
+                    ) {
+                        autoRotatedForTaskId = currentTask.id
+                        isLandscape = true
+                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 playerError = error.localizedMessage
-                    ?: if (strings.isArabic) "تعذر تشغيل هذا الملف" else "Failed to play media"
+                    ?: if (useEnglishUi) "Failed to play media" else "تعذر تشغيل هذا الملف"
             }
         }
         exoPlayer.addListener(listener)
@@ -263,40 +441,57 @@ fun VideoPlayerScreen(
     LaunchedEffect(repeatOne) {
         exoPlayer.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
     }
-    LaunchedEffect(playbackSpeed) {
-        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+
+    LaunchedEffect(playbackSpeed, isLongPressBoosting, playerSettings.longPressSpeed) {
+        val activeSpeed = if (isLongPressBoosting) playerSettings.longPressSpeed else playbackSpeed
+        exoPlayer.playbackParameters = PlaybackParameters(activeSpeed.coerceIn(0.25f, 4.0f))
     }
 
-    LaunchedEffect(exoPlayer, currentTask.id) {
+    LaunchedEffect(audioBoostPercent) {
+        applyAudioBoost(exoPlayer.audioSessionId, audioBoostPercent)
+    }
+
+    // Position ticker + A-B Loop enforcement + auto-save
+    LaunchedEffect(exoPlayer, currentTask.id, loopStartMs, loopEndMs) {
         var ticks = 0
         while (true) {
             if (!isSeeking) {
-                currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                currentPosMs = pos
                 durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                seekSliderMs = currentPosMs.toFloat()
+                seekSliderMs = pos.toFloat()
+
+                val a = loopStartMs
+                val b = loopEndMs
+                if (a != null && b != null && b > a + 400L && pos >= b) {
+                    exoPlayer.seekTo(a)
+                }
             }
             ticks++
-            if (ticks % 10 == 0 && durationMs > 0L) {
+            if (ticks % 12 == 0 && durationMs > 0L && playerSettings.rememberPlaybackPosition) {
                 PlayerPositionStore.savePosition(context, currentTask.id, currentPosMs, durationMs)
             }
-            delay(350L)
+            delay(250L)
         }
     }
 
-    LaunchedEffect(controlsVisible, isPlaying, isLocked, isAudioOnly) {
-        if (controlsVisible && isPlaying && !isLocked && !isAudioOnly) {
-            delay(3500L)
+    // Auto-hide controls after configurable timeout
+    LaunchedEffect(controlsVisible, isPlaying, isLocked, isAudioOnly, isInPipMode, playerSettings.controlsTimeoutSeconds) {
+        if (controlsVisible && isPlaying && !isLocked && !isAudioOnly && !isInPipMode) {
+            delay(playerSettings.controlsTimeoutSeconds.coerceIn(2, 12) * 1000L)
             if (isPlaying && !isSeeking) controlsVisible = false
         }
     }
 
+    // Auto-hide gesture HUD
     LaunchedEffect(hudTrigger) {
         if (hudTrigger > 0L) {
-            delay(1100L)
+            delay(1000L)
             hudLabel = null
         }
     }
 
+    // Sleep timer countdown
     LaunchedEffect(sleepRemainingSec) {
         if (sleepRemainingSec > 0L) {
             delay(1000L)
@@ -304,15 +499,9 @@ fun VideoPlayerScreen(
             sleepRemainingSec = next
             if (next == 0L) {
                 exoPlayer.pause()
-                showHud(if (strings.isArabic) "انتهى مؤقت النوم — تم الإيقاف" else "Sleep timer ended", "info")
+                showHud(if (useEnglishUi) "Sleep Timer Ended" else "انتهى مؤقت النوم", "info")
             }
         }
-    }
-
-    fun switchTrack(newIndex: Int) {
-        if (newIndex !in safePlaylist.indices || newIndex == currentIndex) return
-        PlayerPositionStore.savePosition(context, currentTask.id, exoPlayer.currentPosition, exoPlayer.duration)
-        currentIndex = newIndex
     }
 
     fun seekRelative(deltaMs: Long) {
@@ -333,9 +522,34 @@ fun VideoPlayerScreen(
         }
     }
 
-    BackHandler(enabled = true) {
+    fun cycleAbLoop() {
+        when {
+            loopStartMs == null -> {
+                loopStartMs = currentPosMs
+                loopEndMs = null
+                showHud("A: ${formatTimeMs(currentPosMs)}")
+            }
+            loopEndMs == null -> {
+                val a = loopStartMs ?: 0L
+                if (currentPosMs > a + 500L) {
+                    loopEndMs = currentPosMs
+                    showHud("A-B: ${formatTimeMs(a)} → ${formatTimeMs(currentPosMs)}")
+                } else {
+                    loopStartMs = null
+                    showHud(if (useEnglishUi) "A-B Loop Cleared" else "تم إلغاء التكرار A-B")
+                }
+            }
+            else -> {
+                loopStartMs = null
+                loopEndMs = null
+                showHud(if (useEnglishUi) "A-B Loop Off" else "تكرار A-B: متوقف")
+            }
+        }
+    }
+
+    BackHandler(enabled = !isInPipMode) {
         if (isLocked) {
-            showHud(if (strings.isArabic) "اضغط القفل لفتح الشاشة أولاً" else "Unlock screen first", "info")
+            showHud(if (useEnglishUi) "Unlock screen first" else "افتح قفل الشاشة أولاً")
         } else {
             onClose()
         }
@@ -345,57 +559,140 @@ fun VideoPlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(isLocked) {
+            .onSizeChanged { containerSize = it }
+            // Tap, Double-Tap Seek (inside video frame), Long-Press Speed Boost (inside video frame)
+            .pointerInput(isLocked, isInPipMode, videoRect, playerSettings, seekStepMs) {
                 detectTapGestures(
+                    onPress = {
+                        tryAwaitRelease()
+                        if (isLongPressBoosting) {
+                            isLongPressBoosting = false
+                        }
+                    },
                     onTap = {
-                        controlsVisible = !controlsVisible
+                        if (!isInPipMode) {
+                            controlsVisible = !controlsVisible
+                        }
                     },
                     onDoubleTap = { offset ->
-                        if (isLocked) return@detectTapGestures
-                        val half = size.width / 2f
-                        if (offset.x < half) {
-                            seekRelative(-10_000L)
+                        if (isLocked || isInPipMode || !playerSettings.doubleTapSeekEnabled) return@detectTapGestures
+                        if (!isInsideGestureZone(offset)) return@detectTapGestures
+                        val centerX = if (!videoRect.isEmpty) videoRect.center.x else (size.width / 2f)
+                        if (offset.x < centerX) {
+                            seekRelative(-seekStepMs)
                         } else {
-                            seekRelative(10_000L)
+                            seekRelative(seekStepMs)
                         }
+                    },
+                    onLongPress = { offset ->
+                        if (isLocked || isInPipMode || !playerSettings.longPressSpeedEnabled) return@detectTapGestures
+                        if (!isInsideGestureZone(offset)) return@detectTapGestures
+                        isLongPressBoosting = true
                     }
                 )
             }
-            .pointerInput(isLocked, activity) {
-                var accumBrightness = 0f
-                var accumVolume = 0f
-                var isLeftSide = true
-                detectVerticalDragGestures(
+            // Unified Drag Gesture: Brightness (Left inside video), Volume (Right inside video), Horizontal Seek (inside video)
+            .pointerInput(isLocked, isInPipMode, videoRect, playerSettings, activity) {
+                var mode = GestureDragMode.NONE
+                var totalDx = 0f
+                var totalDy = 0f
+                var startX = 0f
+                var accumBrightness = 0.5f
+                var accumVolume = 0.5f
+                var seekStartPos = 0L
+                var seekTargetPos = 0L
+
+                detectDragGestures(
                     onDragStart = { startOffset ->
-                        if (isLocked) return@detectVerticalDragGestures
-                        isLeftSide = startOffset.x < size.width / 2f
-                        val currentBr = activity?.window?.attributes?.screenBrightness
-                            ?.takeIf { it in 0.01f..1f } ?: 0.5f
-                        accumBrightness = currentBr
-                        accumVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
-                    },
-                    onVerticalDrag = { change, dragAmount ->
-                        if (isLocked) return@detectVerticalDragGestures
-                        change.consume()
-                        val delta = -dragAmount / (size.height.coerceAtLeast(300) * 0.75f)
-                        if (isLeftSide) {
-                            accumBrightness = (accumBrightness + delta).coerceIn(0.05f, 1.0f)
-                            activity?.window?.let { win ->
-                                val lp = win.attributes
-                                lp.screenBrightness = accumBrightness
-                                win.attributes = lp
-                            }
-                            showHud("${(accumBrightness * 100).toInt()}%", "brightness")
-                        } else {
-                            accumVolume = (accumVolume + delta).coerceIn(0f, 1.0f)
-                            val targetVol = (accumVolume * maxVolume).toInt().coerceIn(0, maxVolume)
-                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-                            showHud("${(accumVolume * 100).toInt()}%", "volume")
+                        if (isLocked || isInPipMode || !isInsideGestureZone(startOffset)) {
+                            mode = GestureDragMode.NONE
+                            return@detectDragGestures
                         }
+                        mode = GestureDragMode.UNDECIDED
+                        totalDx = 0f
+                        totalDy = 0f
+                        startX = startOffset.x
+                        accumBrightness = activity?.window?.attributes?.screenBrightness
+                            ?.takeIf { it in 0.01f..1f } ?: 0.5f
+                        accumVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
+                        seekStartPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        seekTargetPos = seekStartPos
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (mode == GestureDragMode.NONE) return@detectDragGestures
+                        change.consume()
+                        totalDx += dragAmount.x
+                        totalDy += dragAmount.y
+
+                        if (mode == GestureDragMode.UNDECIDED) {
+                            if (abs(totalDx) > 16f || abs(totalDy) > 16f) {
+                                mode = if (abs(totalDx) > abs(totalDy)) {
+                                    if (playerSettings.horizontalSeekGestureEnabled) GestureDragMode.HORIZONTAL_SEEK
+                                    else GestureDragMode.NONE
+                                } else {
+                                    if (playerSettings.enableBrightnessVolumeGestures) {
+                                        val centerX = if (!videoRect.isEmpty) videoRect.center.x else (size.width / 2f)
+                                        if (startX < centerX) GestureDragMode.BRIGHTNESS else GestureDragMode.VOLUME
+                                    } else GestureDragMode.NONE
+                                }
+                            } else {
+                                return@detectDragGestures
+                            }
+                        }
+
+                        val refHeight = (if (!videoRect.isEmpty) videoRect.height else size.height.toFloat()).coerceAtLeast(240f)
+                        val refWidth = (if (!videoRect.isEmpty) videoRect.width else size.width.toFloat()).coerceAtLeast(240f)
+
+                        when (mode) {
+                            GestureDragMode.BRIGHTNESS -> {
+                                val delta = -dragAmount.y / (refHeight * 0.85f)
+                                accumBrightness = (accumBrightness + delta).coerceIn(0.05f, 1.0f)
+                                activity?.window?.let { win ->
+                                    val lp = win.attributes
+                                    lp.screenBrightness = accumBrightness
+                                    win.attributes = lp
+                                }
+                                showHud("${(accumBrightness * 100).toInt()}%", "brightness")
+                            }
+                            GestureDragMode.VOLUME -> {
+                                val delta = -dragAmount.y / (refHeight * 0.85f)
+                                accumVolume = (accumVolume + delta).coerceIn(0f, 1.0f)
+                                val targetVol = (accumVolume * maxVolume).toInt().coerceIn(0, maxVolume)
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                showHud("${(accumVolume * 100).toInt()}%", "volume")
+                            }
+                            GestureDragMode.HORIZONTAL_SEEK -> {
+                                val maxDur = exoPlayer.duration.coerceAtLeast(0L)
+                                if (maxDur > 0L) {
+                                    val deltaSec = ((totalDx / refWidth) * 90f).toLong()
+                                    seekTargetPos = (seekStartPos + deltaSec * 1000L).coerceIn(0L, maxDur)
+                                    isSeeking = true
+                                    seekSliderMs = seekTargetPos.toFloat()
+                                    val sign = if (deltaSec >= 0) "+" else ""
+                                    showHud("${formatTimeMs(seekTargetPos)} ($sign${deltaSec}s)", "seek")
+                                }
+                            }
+                            else -> Unit
+                        }
+                    },
+                    onDragEnd = {
+                        if (mode == GestureDragMode.HORIZONTAL_SEEK) {
+                            exoPlayer.seekTo(seekTargetPos)
+                            currentPosMs = seekTargetPos
+                            isSeeking = false
+                        }
+                        mode = GestureDragMode.NONE
+                    },
+                    onDragCancel = {
+                        if (mode == GestureDragMode.HORIZONTAL_SEEK) {
+                            isSeeking = false
+                        }
+                        mode = GestureDragMode.NONE
                     }
                 )
             }
     ) {
+        // 1. Video Surface OR Audio Artwork View
         if (!isAudioOnly) {
             AndroidView(
                 factory = { ctx ->
@@ -422,9 +719,7 @@ fun VideoPlayerScreen(
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(listOf(Color(0xFF0D1526), Color(0xFF060910)))
-                    )
+                    .background(Brush.verticalGradient(listOf(Color(0xFF0D1526), Color(0xFF060910))))
                     .padding(32.dp)
             ) {
                 Surface(
@@ -442,12 +737,7 @@ fun VideoPlayerScreen(
                         )
                     } else {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            Icon(
-                                imageVector = Icons.Rounded.MusicNote,
-                                contentDescription = null,
-                                tint = AppPrimary,
-                                modifier = Modifier.size(72.dp)
-                            )
+                            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = AppPrimary, modifier = Modifier.size(72.dp))
                         }
                     }
                 }
@@ -468,62 +758,90 @@ fun VideoPlayerScreen(
             }
         }
 
-        if (isBuffering && playerError == null) {
-            CircularProgressIndicator(
-                color = AppPrimary,
-                modifier = Modifier.align(Alignment.Center)
-            )
+        // 2. Buffering indicator
+        if (isBuffering && playerError == null && !isInPipMode) {
+            CircularProgressIndicator(color = AppPrimary, modifier = Modifier.align(Alignment.Center))
         }
 
-        playerError?.let { err ->
-            Surface(
-                color = AppSurface.copy(alpha = 0.94f),
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, AppDanger.copy(alpha = 0.6f)),
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(24.dp)
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(20.dp)
+        // 3. Error Overlay
+        if (!isInPipMode) {
+            playerError?.let { err ->
+                Surface(
+                    color = AppSurface.copy(alpha = 0.94f),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, AppDanger.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp)
                 ) {
-                    Text(
-                        text = err,
-                        color = Color(0xFFFCA5A5),
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = { loadTaskIntoPlayer(currentTask) },
-                            colors = ButtonDefaults.buttonColors(containerColor = AppPrimary)
-                        ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (strings.isArabic) "إعادة المحاولة" else "Retry")
-                        }
-                        OutlinedButton(onClick = { onOpenExternal(currentTask) }) {
-                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (strings.isArabic) "مشغّل خارجي" else "External")
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(20.dp)
+                    ) {
+                        Text(text = err, color = Color(0xFFFCA5A5), style = MaterialTheme.typography.titleMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = { loadTaskIntoPlayer(currentTask) },
+                                colors = ButtonDefaults.buttonColors(containerColor = AppPrimary)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (useEnglishUi) "Retry" else "إعادة المحاولة")
+                            }
+                            OutlinedButton(onClick = { onOpenExternal(currentTask) }) {
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (useEnglishUi) "External" else "مشغّل خارجي")
+                            }
                         }
                     }
                 }
             }
         }
 
+        // 4. Long-Press Speed Boost Active Pill
         AnimatedVisibility(
-            visible = hudLabel != null,
+            visible = isLongPressBoosting && !isInPipMode,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 64.dp)
+                .padding(top = 20.dp)
         ) {
             Surface(
-                color = Color.Black.copy(alpha = 0.78f),
+                color = AppPrimary.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(24.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                ) {
+                    Icon(Icons.Rounded.FastForward, contentDescription = null, tint = Color(0xFF052E1C), modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "${playerSettings.longPressSpeed}x",
+                        color = Color(0xFF052E1C),
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+        }
+
+        // 5. Gesture / Status HUD Pill
+        AnimatedVisibility(
+            visible = hudLabel != null && !isLongPressBoosting && !isInPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 62.dp)
+        ) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.80f),
                 shape = RoundedCornerShape(24.dp),
                 border = BorderStroke(1.dp, AppBorder)
             ) {
@@ -537,19 +855,15 @@ fun VideoPlayerScreen(
                         "volume" -> Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = AppSecondary, modifier = Modifier.size(18.dp))
                         else -> Unit
                     }
-                    Text(
-                        text = hudLabel.orEmpty(),
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
-                    )
+                    Text(text = hudLabel.orEmpty(), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 }
             }
         }
 
-        if (isLocked && controlsVisible) {
+        // 6. Screen Lock Button (when locked)
+        if (isLocked && controlsVisible && !isInPipMode) {
             Surface(
-                color = Color.Black.copy(alpha = 0.7f),
+                color = Color.Black.copy(alpha = 0.72f),
                 shape = CircleShape,
                 border = BorderStroke(1.dp, AppPrimary),
                 modifier = Modifier
@@ -558,15 +872,16 @@ fun VideoPlayerScreen(
             ) {
                 IconButton(onClick = {
                     isLocked = false
-                    showHud(if (strings.isArabic) "تم فتح الشاشة" else "Screen unlocked")
+                    showHud(if (useEnglishUi) "Unlocked" else "تم فتح الشاشة")
                 }) {
                     Icon(Icons.Rounded.Lock, contentDescription = "Unlock", tint = AppPrimary)
                 }
             }
         }
 
+        // 7. Full Controls Overlay (LTR English-style layout when enabled; hidden in PiP)
         AnimatedVisibility(
-            visible = !isLocked && (controlsVisible || isAudioOnly),
+            visible = !isLocked && !isInPipMode && (controlsVisible || isAudioOnly),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -576,83 +891,114 @@ fun VideoPlayerScreen(
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.75f),
-                            0.25f to Color.Transparent,
+                            0f to Color.Black.copy(alpha = 0.78f),
+                            0.24f to Color.Transparent,
                             0.72f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.85f)
+                            1f to Color.Black.copy(alpha = 0.88f)
                         )
                     )
             ) {
+                // Top Bar: Back | Title | PiP | Info | Sleep | Share | External
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
                         .statusBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 8.dp)
+                        .padding(horizontal = 6.dp, vertical = 6.dp)
                 ) {
                     IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = strings.close, tint = Color.White)
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = currentTask.title,
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
+                            fontSize = 14.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val sub = buildList {
+                        val meta = buildList {
                             add(currentTask.qualityLabel)
                             if (safePlaylist.size > 1) add("${currentIndex + 1}/${safePlaylist.size}")
+                            if (audioBoostPercent > 100) add("Boost $audioBoostPercent%")
                             if (sleepRemainingSec > 0L) add("⏱ ${formatTimeMs(sleepRemainingSec * 1000L)}")
                         }.joinToString(" • ")
-                        Text(text = sub, color = AppTextSecondary, fontSize = 11.sp, maxLines = 1)
+                        Text(text = meta, color = AppTextSecondary, fontSize = 11.sp, maxLines = 1)
                     }
+
+                    if (!isAudioOnly && playerSettings.pipEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        IconButton(onClick = {
+                            mainActivity?.enterVideoPipMode(
+                                videoWidth.takeIf { it > 0 } ?: 16,
+                                videoHeight.takeIf { it > 0 } ?: 9
+                            )
+                        }) {
+                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White, modifier = Modifier.size(21.dp))
+                        }
+                    }
+
+                    IconButton(onClick = { showInfoDialog = true }) {
+                        Icon(Icons.Rounded.Info, contentDescription = "Info", tint = Color.White, modifier = Modifier.size(21.dp))
+                    }
+
                     IconButton(onClick = { showSleepDialog = true }) {
                         Icon(
                             Icons.Rounded.Timer,
                             contentDescription = "Sleep Timer",
-                            tint = if (sleepRemainingSec > 0L) AppPrimary else Color.White
+                            tint = if (sleepRemainingSec > 0L) AppPrimary else Color.White,
+                            modifier = Modifier.size(21.dp)
                         )
                     }
+
                     IconButton(onClick = { onShare(currentTask) }) {
-                        Icon(Icons.Rounded.Share, contentDescription = strings.share, tint = Color.White)
+                        Icon(Icons.Rounded.Share, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(20.dp))
                     }
+
                     IconButton(onClick = {
                         exoPlayer.pause()
                         onOpenExternal(currentTask)
                     }) {
-                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = strings.open, tint = Color.White)
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "External", tint = Color.White, modifier = Modifier.size(20.dp))
                     }
                 }
 
+                // Center Transport: Prev | -Ns | Play/Pause | +Ns | Next (Strict LTR!)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.align(Alignment.Center)
                 ) {
                     if (safePlaylist.size > 1) {
-                        IconButton(
-                            onClick = { switchTrack(currentIndex - 1) },
-                            enabled = currentIndex > 0
-                        ) {
+                        IconButton(onClick = { switchTrack(currentIndex - 1) }, enabled = currentIndex > 0) {
                             Icon(
                                 Icons.Rounded.SkipPrevious,
-                                contentDescription = "Previous",
+                                contentDescription = "Prev",
                                 tint = if (currentIndex > 0) Color.White else Color.White.copy(alpha = 0.35f),
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(30.dp)
                             )
                         }
                     }
 
-                    IconButton(onClick = { seekRelative(-10_000L) }) {
-                        Icon(Icons.Rounded.Replay10, contentDescription = "-10s", tint = Color.White, modifier = Modifier.size(34.dp))
+                    Surface(
+                        onClick = { seekRelative(-seekStepMs) },
+                        color = Color.Black.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.FastRewind, contentDescription = "-${seekStepSec}s", tint = Color.White, modifier = Modifier.size(22.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Text("${seekStepSec}s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
                     }
 
                     Surface(
-                        color = AppPrimary.copy(alpha = 0.92f),
+                        color = AppPrimary.copy(alpha = 0.94f),
                         shape = CircleShape,
                         modifier = Modifier.size(62.dp)
                     ) {
@@ -676,30 +1022,40 @@ fun VideoPlayerScreen(
                         }
                     }
 
-                    IconButton(onClick = { seekRelative(10_000L) }) {
-                        Icon(Icons.Rounded.Forward10, contentDescription = "+10s", tint = Color.White, modifier = Modifier.size(34.dp))
+                    Surface(
+                        onClick = { seekRelative(seekStepMs) },
+                        color = Color.Black.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text("${seekStepSec}s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Icon(Icons.Rounded.FastForward, contentDescription = "+${seekStepSec}s", tint = Color.White, modifier = Modifier.size(22.dp))
+                        }
                     }
 
                     if (safePlaylist.size > 1) {
-                        IconButton(
-                            onClick = { switchTrack(currentIndex + 1) },
-                            enabled = currentIndex < safePlaylist.lastIndex
-                        ) {
+                        IconButton(onClick = { switchTrack(currentIndex + 1) }, enabled = currentIndex < safePlaylist.lastIndex) {
                             Icon(
                                 Icons.Rounded.SkipNext,
                                 contentDescription = "Next",
                                 tint = if (currentIndex < safePlaylist.lastIndex) Color.White else Color.White.copy(alpha = 0.35f),
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(30.dp)
                             )
                         }
                     }
                 }
 
+                // Bottom Bar: LTR Seekbar + Pro Tool Strip (Lock, Speed, Boost, A-B Loop, Repeat, Resize, Rotate)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 14.dp, vertical = 14.dp)
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -747,36 +1103,56 @@ fun VideoPlayerScreen(
                         IconButton(onClick = {
                             isLocked = true
                             controlsVisible = true
-                            showHud(if (strings.isArabic) "تم قفل الشاشة" else "Screen locked")
+                            showHud(if (useEnglishUi) "Locked" else "تم قفل الشاشة")
                         }) {
-                            Icon(Icons.Rounded.LockOpen, contentDescription = "Lock", tint = Color.White)
+                            Icon(Icons.Rounded.LockOpen, contentDescription = "Lock", tint = Color.White, modifier = Modifier.size(21.dp))
                         }
 
                         TextButton(onClick = { showSpeedDialog = true }) {
-                            Icon(Icons.Rounded.Speed, contentDescription = null, tint = AppSecondary, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(Icons.Rounded.Speed, contentDescription = null, tint = AppSecondary, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("${playbackSpeed}x", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+
+                        TextButton(onClick = { showBoostDialog = true }) {
+                            Icon(
+                                Icons.Rounded.GraphicEq,
+                                contentDescription = "Boost",
+                                tint = if (audioBoostPercent > 100) AppWarning else Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
                             Text(
-                                text = "${playbackSpeed}x",
-                                color = Color.White,
+                                "${audioBoostPercent}%",
+                                color = if (audioBoostPercent > 100) AppWarning else Color.White,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
+                                fontSize = 11.sp
+                            )
+                        }
+
+                        TextButton(onClick = { cycleAbLoop() }) {
+                            val abText = when {
+                                loopStartMs != null && loopEndMs != null -> "A↔B"
+                                loopStartMs != null -> "A…"
+                                else -> "A-B"
+                            }
+                            Text(
+                                text = abText,
+                                color = if (loopStartMs != null) AppPrimary else Color.White,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.sp
                             )
                         }
 
                         IconButton(onClick = {
                             repeatOne = !repeatOne
-                            showHud(
-                                if (repeatOne) {
-                                    if (strings.isArabic) "تكرار الفيديو: مفعل" else "Repeat: ON"
-                                } else {
-                                    if (strings.isArabic) "تكرار الفيديو: متوقف" else "Repeat: OFF"
-                                }
-                            )
+                            showHud(if (repeatOne) "Repeat: ON" else "Repeat: OFF")
                         }) {
                             Icon(
                                 imageVector = if (repeatOne) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
                                 contentDescription = "Repeat",
-                                tint = if (repeatOne) AppPrimary else Color.White
+                                tint = if (repeatOne) AppPrimary else Color.White,
+                                modifier = Modifier.size(21.dp)
                             )
                         }
 
@@ -785,11 +1161,11 @@ fun VideoPlayerScreen(
                                 resizeModeIndex = (resizeModeIndex + 1) % 3
                                 showHud(resizeLabel)
                             }) {
-                                Icon(Icons.Rounded.AspectRatio, contentDescription = "Resize", tint = Color.White)
+                                Icon(Icons.Rounded.AspectRatio, contentDescription = "Resize", tint = Color.White, modifier = Modifier.size(21.dp))
                             }
 
                             IconButton(onClick = { toggleOrientation() }) {
-                                Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
+                                Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate", tint = Color.White, modifier = Modifier.size(21.dp))
                             }
                         }
                     }
@@ -798,14 +1174,15 @@ fun VideoPlayerScreen(
         }
     }
 
+    // Speed Selection Dialog
     if (showSpeedDialog) {
-        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
         AlertDialog(
             onDismissRequest = { showSpeedDialog = false },
             containerColor = AppSurface,
-            title = { Text(if (strings.isArabic) "سرعة التشغيل" else "Playback Speed", color = AppTextPrimary) },
+            title = { Text(if (useEnglishUi) "Playback Speed" else "سرعة التشغيل", color = AppTextPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     speeds.forEach { spd ->
                         val selected = playbackSpeed == spd
                         Surface(
@@ -820,10 +1197,48 @@ fun VideoPlayerScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = if (spd == 1.0f) {
-                                    if (strings.isArabic) "1.0x (عادي)" else "1.0x (Normal)"
-                                } else "${spd}x",
+                                text = if (spd == 1.0f) "1.0x (Normal)" else "${spd}x",
                                 color = if (selected) AppPrimary else AppTextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSpeedDialog = false }) {
+                    Text(if (useEnglishUi) "Close" else "إغلاق", color = AppTextSecondary)
+                }
+            }
+        )
+    }
+
+    // Audio Boost Dialog (100% - 200%)
+    if (showBoostDialog) {
+        val levels = listOf(100, 125, 150, 175, 200)
+        AlertDialog(
+            onDismissRequest = { showBoostDialog = false },
+            containerColor = AppSurface,
+            title = { Text(if (useEnglishUi) "Audio Volume Boost" else "تضخيم الصوت", color = AppTextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    levels.forEach { pct ->
+                        val selected = audioBoostPercent == pct
+                        Surface(
+                            onClick = {
+                                audioBoostPercent = pct
+                                showBoostDialog = false
+                                showHud("Boost: $pct%")
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) AppWarning.copy(alpha = 0.22f) else AppSurfaceElevated,
+                            border = BorderStroke(1.dp, if (selected) AppWarning else AppBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (pct == 100) "100% (Normal)" else "$pct% (+${pct - 100}%)",
+                                color = if (selected) AppWarning else AppTextPrimary,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                             )
@@ -832,24 +1247,26 @@ fun VideoPlayerScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showSpeedDialog = false }) {
-                    Text(strings.close, color = AppTextSecondary)
+                TextButton(onClick = { showBoostDialog = false }) {
+                    Text(if (useEnglishUi) "Close" else "إغلاق", color = AppTextSecondary)
                 }
             }
         )
     }
 
+    // Sleep Timer Dialog
     if (showSleepDialog) {
         val options = listOf(
-            0L to (if (strings.isArabic) "إيقاف المؤقت" else "Off"),
-            15L * 60L to (if (strings.isArabic) "15 دقيقة" else "15 minutes"),
-            30L * 60L to (if (strings.isArabic) "30 دقيقة" else "30 minutes"),
-            60L * 60L to (if (strings.isArabic) "60 دقيقة" else "60 minutes")
+            0L to "Off",
+            15L * 60L to "15 min",
+            30L * 60L to "30 min",
+            45L * 60L to "45 min",
+            60L * 60L to "60 min"
         )
         AlertDialog(
             onDismissRequest = { showSleepDialog = false },
             containerColor = AppSurface,
-            title = { Text(if (strings.isArabic) "مؤقت النوم" else "Sleep Timer", color = AppTextPrimary) },
+            title = { Text(if (useEnglishUi) "Sleep Timer" else "مؤقت النوم", color = AppTextPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     options.forEach { (sec, label) ->
@@ -857,7 +1274,7 @@ fun VideoPlayerScreen(
                             onClick = {
                                 sleepRemainingSec = sec
                                 showSleepDialog = false
-                                showHud(label)
+                                showHud("Timer: $label")
                             },
                             shape = RoundedCornerShape(10.dp),
                             color = AppSurfaceElevated,
@@ -876,10 +1293,79 @@ fun VideoPlayerScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showSleepDialog = false }) {
-                    Text(strings.close, color = AppTextSecondary)
+                    Text(if (useEnglishUi) "Close" else "إغلاق", color = AppTextSecondary)
                 }
             }
         )
+    }
+
+    // Technical Media Info Dialog
+    if (showInfoDialog) {
+        val vf = exoPlayer.videoFormat
+        val af = exoPlayer.audioFormat
+        val infoLines = buildList {
+            add("Title: ${currentTask.title}")
+            add("Format: ${currentTask.outputFormat.extension.uppercase()} • ${currentTask.qualityLabel}")
+            if (vf != null) {
+                val fps = if (vf.frameRate > 0f) " @ ${vf.frameRate.toInt()}fps" else ""
+                add("Video: ${vf.width}x${vf.height}$fps (${vf.codecs ?: vf.sampleMimeType ?: "—"})")
+            }
+            if (af != null) {
+                add("Audio: ${af.sampleRate} Hz • ${af.channelCount}ch (${af.codecs ?: af.sampleMimeType ?: "—"})")
+            }
+            if (currentTask.outputFileSizeBytes > 0L) {
+                add("Size: ${formatBytes(currentTask.outputFileSizeBytes)}")
+            }
+            add("Folder: ${currentTask.targetFolderLabel}")
+        }
+        AlertDialog(
+            onDismissRequest = { showInfoDialog = false },
+            containerColor = AppSurface,
+            title = { Text("Media Info", color = AppTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    infoLines.forEach { line ->
+                        Text(text = line, color = AppTextSecondary, fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showInfoDialog = false }) {
+                    Text("OK", color = AppPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+}
+
+private fun computeVideoRect(
+    containerWidth: Float,
+    containerHeight: Float,
+    videoWidth: Int,
+    videoHeight: Int,
+    pixelRatio: Float,
+    resizeModeIndex: Int,
+    isAudioOnly: Boolean
+): Rect {
+    if (containerWidth <= 0f || containerHeight <= 0f) return Rect.Zero
+    if (isAudioOnly || videoWidth <= 0 || videoHeight <= 0) {
+        return Rect(0f, 0f, containerWidth, containerHeight)
+    }
+    if (resizeModeIndex == 1 || resizeModeIndex == 2) {
+        return Rect(0f, 0f, containerWidth, containerHeight)
+    }
+    val videoAspect = ((videoWidth * pixelRatio) / videoHeight.toFloat()).coerceIn(0.1f, 10f)
+    val containerAspect = containerWidth / containerHeight
+    return if (videoAspect > containerAspect) {
+        val renderedW = containerWidth
+        val renderedH = containerWidth / videoAspect
+        val top = (containerHeight - renderedH) / 2f
+        Rect(0f, top, renderedW, top + renderedH)
+    } else {
+        val renderedH = containerHeight
+        val renderedW = containerHeight * videoAspect
+        val left = (containerWidth - renderedW) / 2f
+        Rect(left, 0f, left + renderedW, renderedH)
     }
 }
 

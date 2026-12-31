@@ -1,5 +1,11 @@
 package com.multidl.app.ui.screens
 
+import com.multidl.app.core.PlayerSettings
+
+import androidx.compose.material.icons.rounded.PlayArrow
+
+import androidx.compose.foundation.layout.Box
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -92,6 +98,7 @@ fun SettingsScreen(
     onSetBrowserPopupBlock: (Boolean) -> Unit,
     onClearBrowserData: () -> Unit,
     onCleanTempFiles: () -> Unit,
+    onUpdatePlayerSettings: ((PlayerSettings) -> PlayerSettings) -> Unit,
     onUpdateSiteQuality: (SiteId, Int) -> Unit,
     onUpdateSiteFormat: (SiteId, OutputFormat) -> Unit,
     onUpdateSiteNoWatermark: (SiteId, Boolean) -> Unit,
@@ -356,6 +363,240 @@ fun SettingsScreen(
             }
         }
 
+
+        // Organized Built-in Video Player Settings Section
+        item {
+            val ps = settings.playerSettings
+            val ar = strings.isArabic
+            SettingsCard(
+                title = if (ar) "مشغّل الفيديو المدمج (الإعدادات الكاملة)" else "Built-in Video Player Settings",
+                icon = Icons.Rounded.PlayArrow,
+                accent = AppPrimary
+            ) {
+                // --- 1. Display & Layout ---
+                Text(
+                    text = if (ar) "1) المظهر والتنسيق" else "1) Display & Layout",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AppPrimary,
+                    fontSize = 13.sp
+                )
+                PlayerToggleRow(
+                    title = if (ar) "تنسيق وشكل المشغّل بالإنجليزية (LTR)" else "English LTR Player Layout",
+                    desc = if (ar) "شريط التقدم وأزرار التقديم والترجيع من اليسار لليمين دائماً" else "Keep seekbar and skip controls left-to-right",
+                    checked = ps.forceLtrPlayerLayout,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(forceLtrPlayerLayout = v) } }
+                )
+                Text(
+                    text = if (ar) "وضع العرض الافتراضي للفيديو" else "Default Video Resize Mode",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0 to "Fit", 1 to "Zoom", 2 to "Stretch").forEach { (idx, label) ->
+                        FilterChip(
+                            selected = ps.defaultResizeMode == idx,
+                            onClick = { onUpdatePlayerSettings { it.copy(defaultResizeMode = idx) } },
+                            label = { Text(label, fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AppPrimary.copy(alpha = 0.22f),
+                                selectedLabelColor = AppPrimary
+                            )
+                        )
+                    }
+                }
+                PlayerToggleRow(
+                    title = if (ar) "تدوير أفقي تلقائي للفيديوهات العريضة" else "Auto-Landscape for Wide Videos",
+                    desc = if (ar) "يقلب الشاشة تلقائياً للوضع الأفقي عند فتح فيديو عريض" else "Automatically switch to landscape for widescreen videos",
+                    checked = ps.autoLandscapeWideVideos,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(autoLandscapeWideVideos = v) } }
+                )
+                Text(
+                    text = if (ar) "إخفاء أزرار التحكم تلقائياً بعد" else "Auto-Hide Controls After",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(3, 5, 8).forEach { sec ->
+                        FilterChip(
+                            selected = ps.controlsTimeoutSeconds == sec,
+                            onClick = { onUpdatePlayerSettings { it.copy(controlsTimeoutSeconds = sec) } },
+                            label = { Text("${sec}s", fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AppSecondary.copy(alpha = 0.22f),
+                                selectedLabelColor = AppSecondary
+                            )
+                        )
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(AppBorder.copy(alpha = 0.6f)))
+
+                // --- 2. Speed & Seeking ---
+                Text(
+                    text = if (ar) "2) السرعة والتخطي" else "2) Speed & Seeking",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AppPrimary,
+                    fontSize = 13.sp
+                )
+                Text(
+                    text = if (ar) "سرعة التشغيل الافتراضية" else "Default Playback Speed",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f).forEach { spd ->
+                        FilterChip(
+                            selected = ps.defaultPlaybackSpeed == spd,
+                            onClick = { onUpdatePlayerSettings { it.copy(defaultPlaybackSpeed = spd) } },
+                            label = { Text("${spd}x", fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AppPrimary.copy(alpha = 0.22f),
+                                selectedLabelColor = AppPrimary
+                            )
+                        )
+                    }
+                }
+                PlayerToggleRow(
+                    title = if (ar) "تسريع الفيديو عند الضغط المطوّل" else "Long-Press Speed Boost",
+                    desc = if (ar) "استمر بالضغط على الفيديو لتسريعه مؤقتاً ويعود للطبيعي عند رفع إصبعك" else "Hold video to speed up temporarily, release to restore",
+                    checked = ps.longPressSpeedEnabled,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(longPressSpeedEnabled = v) } }
+                )
+                if (ps.longPressSpeedEnabled) {
+                    Text(
+                        text = if (ar) "سرعة الضغط المطوّل" else "Long-Press Speed",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(1.5f, 2.0f, 2.5f, 3.0f).forEach { spd ->
+                            FilterChip(
+                                selected = ps.longPressSpeed == spd,
+                                onClick = { onUpdatePlayerSettings { it.copy(longPressSpeed = spd) } },
+                                label = { Text("${spd}x", fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AppPrimary.copy(alpha = 0.22f),
+                                    selectedLabelColor = AppPrimary
+                                )
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = if (ar) "مدة التخطي (تقديم / ترجيع)" else "Skip Step Duration",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(5, 10, 15, 30).forEach { sec ->
+                        FilterChip(
+                            selected = ps.seekStepSeconds == sec,
+                            onClick = { onUpdatePlayerSettings { it.copy(seekStepSeconds = sec) } },
+                            label = { Text("${sec}s", fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AppSecondary.copy(alpha = 0.22f),
+                                selectedLabelColor = AppSecondary
+                            )
+                        )
+                    }
+                }
+                PlayerToggleRow(
+                    title = if (ar) "التخطي باللمس المزدوج يمين ويسار" else "Double-Tap Left/Right to Seek",
+                    desc = if (ar) "لمس مزدوج على اليمين للتقديم وعلى اليسار للترجيع" else "Double-tap right to forward, left to rewind",
+                    checked = ps.doubleTapSeekEnabled,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(doubleTapSeekEnabled = v) } }
+                )
+
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(AppBorder.copy(alpha = 0.6f)))
+
+                // --- 3. Touch Gestures ---
+                Text(
+                    text = if (ar) "3) الإيماءات والتحكم باللمس" else "3) Touch Gestures",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AppPrimary,
+                    fontSize = 13.sp
+                )
+                PlayerToggleRow(
+                    title = if (ar) "حصر الإيماءات داخل إطار الفيديو فقط" else "Restrict Gestures to Video Area Only",
+                    desc = if (ar) "يمنع تغيير الصوت والإضاءة عند لمس المساحات السوداء أعلى/أسفل الفيديو" else "Ignores gestures in black letterbox bars around the video",
+                    checked = ps.gesturesOnlyInVideoArea,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(gesturesOnlyInVideoArea = v) } }
+                )
+                PlayerToggleRow(
+                    title = if (ar) "السحب الرأسي للسطوع والصوت" else "Vertical Swipe Brightness & Volume",
+                    desc = if (ar) "الجانب الأيسر للسطوع والجانب الأيمن لمستوى الصوت" else "Left side adjusts brightness, right side adjusts volume",
+                    checked = ps.enableBrightnessVolumeGestures,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(enableBrightnessVolumeGestures = v) } }
+                )
+                PlayerToggleRow(
+                    title = if (ar) "السحب الأفقي لتقديم وترجيع الفيديو" else "Horizontal Swipe to Seek",
+                    desc = if (ar) "اسحب يميناً أو يساراً داخل الفيديو للتنقل السلس في الوقت" else "Drag horizontally across video to scrub timeline",
+                    checked = ps.enableHorizontalSeekGesture,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(enableHorizontalSeekGesture = v) } }
+                )
+
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(AppBorder.copy(alpha = 0.6f)))
+
+                // --- 4. PiP & Advanced Playback ---
+                Text(
+                    text = if (ar) "4) صورة داخل صورة (PiP) والتشغيل المتقدم" else "4) PiP & Advanced Playback",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AppPrimary,
+                    fontSize = 13.sp
+                )
+                PlayerToggleRow(
+                    title = if (ar) "تفعيل ميزة صورة داخل صورة (PiP)" else "Enable Picture-in-Picture (PiP)",
+                    desc = if (ar) "تشغيل الفيديو في نافذة عائمة صغيرة فوق التطبيقات الأخرى" else "Play video in a floating window over other apps",
+                    checked = ps.pipEnabled,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(pipEnabled = v) } }
+                )
+                if (ps.pipEnabled) {
+                    PlayerToggleRow(
+                        title = if (ar) "دخول تلقائي لـ PiP عند الخروج من التطبيق" else "Auto-Enter PiP on Home",
+                        desc = if (ar) "يتحول الفيديو تلقائياً لنافذة عائمة عند الضغط على زر الرئيسية" else "Automatically enters PiP when pressing Home while playing",
+                        checked = ps.autoPipOnLeave,
+                        onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(autoPipOnLeave = v) } }
+                    )
+                }
+                PlayerToggleRow(
+                    title = if (ar) "حفظ واستكمال آخر موضع توقف" else "Remember Playback Position",
+                    desc = if (ar) "يكمل كل فيديو من آخر ثانية توقفت عندها تلقائياً" else "Automatically resumes each video where you left off",
+                    checked = ps.rememberPlaybackPosition,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(rememberPlaybackPosition = v) } }
+                )
+                PlayerToggleRow(
+                    title = if (ar) "تشغيل الفيديو التالي تلقائياً" else "Auto-Play Next Video",
+                    desc = if (ar) "ينتقل تلقائياً للفيديو التالي في قائمة التحميلات عند الانتهاء" else "Automatically plays next downloaded item when finished",
+                    checked = ps.autoPlayNext,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(autoPlayNext = v) } }
+                )
+                PlayerToggleRow(
+                    title = if (ar) "استمرار تشغيل الصوت في الخلفية" else "Background Audio Playback",
+                    desc = if (ar) "يُبقي الصوت شغالاً عند إغلاق الشاشة أو الخروج بدون PiP" else "Keep audio playing when minimizing the app",
+                    checked = ps.backgroundAudioPlayback,
+                    onCheckedChange = { v -> onUpdatePlayerSettings { it.copy(backgroundAudioPlayback = v) } }
+                )
+                Text(
+                    text = if (ar) "تضخيم الصوت الافتراضي (Audio Boost)" else "Default Audio Boost",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(100, 125, 150, 175, 200).forEach { pct ->
+                        FilterChip(
+                            selected = ps.defaultAudioBoostPercent == pct,
+                            onClick = { onUpdatePlayerSettings { it.copy(defaultAudioBoostPercent = pct) } },
+                            label = { Text("${pct}%", fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AppPrimary.copy(alpha = 0.22f),
+                                selectedLabelColor = AppPrimary
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
         // Smart Browser & Privacy Section (AdBlock + Popup Blocker + Cookies + Clear Cache)
         item {
             SettingsCard(
@@ -484,5 +725,28 @@ private fun SettingsCard(
             }
             content()
         }
+    }
+}
+
+@Composable
+private fun PlayerToggleRow(
+    title: String,
+    desc: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text(desc, style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = AppPrimary,
+                checkedTrackColor = AppPrimary.copy(alpha = 0.35f)
+            )
+        )
     }
 }

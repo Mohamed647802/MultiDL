@@ -1,5 +1,11 @@
 package com.multidl.app
 
+import android.util.Rational
+
+import android.content.res.Configuration
+
+import android.app.PictureInPictureParams
+
 import android.Manifest
 import android.app.Activity
 import android.content.ClipboardManager
@@ -107,6 +113,48 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    val isInPipModeState = mutableStateOf(false)
+    @Volatile var isPlayerActivelyPlaying: Boolean = false
+    @Volatile var lastVideoAspectWidth: Int = 16
+    @Volatile var lastVideoAspectHeight: Int = 9
+
+    fun enterVideoPipMode(aspectWidth: Int = lastVideoAspectWidth, aspectHeight: Int = lastVideoAspectHeight) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val safeW = aspectWidth.coerceAtLeast(1)
+                val safeH = aspectHeight.coerceAtLeast(1)
+                val ratio = safeW.toFloat() / safeH.toFloat()
+                val rational = when {
+                    ratio > 2.35f -> Rational(235, 100)
+                    ratio < 0.43f -> Rational(100, 235)
+                    else -> Rational(safeW, safeH)
+                }
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(rational)
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val cfg = viewModel.settings.value.playerSettings
+        val playingId = viewModel.playingTaskId.value
+        val activeTask = playingId?.let { id -> viewModel.tasks.value.firstOrNull { it.id == id } }
+        if (isPlayerActivelyPlaying && activeTask != null && !activeTask.outputFormat.isAudioOnly && cfg.pipEnabled && cfg.autoPipOnLeave) {
+            enterVideoPipMode(lastVideoAspectWidth, lastVideoAspectHeight)
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState.value = isInPictureInPictureMode
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -409,6 +457,7 @@ private fun MultiDLRoot(
                         onSetBrowserPopupBlock = viewModel::setBrowserPopupBlock,
                         onClearBrowserData = viewModel::clearBrowserCacheAndCookies,
                         onCleanTempFiles = viewModel::cleanTempFiles,
+                        onUpdatePlayerSettings = viewModel::updatePlayerSettings,
                         onUpdateSiteQuality = viewModel::updateSiteDefaultQuality,
                         onUpdateSiteFormat = viewModel::updateSiteDefaultFormat,
                         onUpdateSiteNoWatermark = viewModel::updateSiteNoWatermark,
@@ -486,6 +535,7 @@ private fun MultiDLRoot(
             VideoPlayerScreen(
                 initialTask = activePlayTask,
                 playlist = playableQueue.ifEmpty { listOf(activePlayTask) },
+                playerSettings = settings.playerSettings,
                 strings = strings,
                 onClose = { viewModel.closeBuiltInPlayer() },
                 onOpenExternal = { task -> viewModel.storageManager.openFile(task.outputFileUri, task.outputFormat) },

@@ -1,5 +1,7 @@
 package com.multidl.app.ui
 
+import com.multidl.app.core.PlayerSettings
+
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -682,6 +684,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setUseBrowserCookies(enabled: Boolean) {
         viewModelScope.launch {
             container.preferences.updateSettings { it.copy(useBrowserCookies = enabled) }
+        }
+    }
+
+    fun updatePlayerSettings(transform: (PlayerSettings) -> PlayerSettings) {
+        viewModelScope.launch {
+            container.preferences.updateSettings { current ->
+                current.copy(playerSettings = transform(current.playerSettings))
+            }
         }
     }
 

@@ -105,6 +105,28 @@ data class BrowserPreferences(
 )
 
 @Serializable
+data class PlayerSettings(
+    val forceLtrPlayerLayout: Boolean = true,
+    val defaultPlaybackSpeed: Float = 1.0f,
+    val longPressSpeedEnabled: Boolean = true,
+    val longPressSpeed: Float = 2.0f,
+    val seekStepSeconds: Int = 10,
+    val doubleTapSeekEnabled: Boolean = true,
+    val gesturesOnlyInVideoArea: Boolean = true,
+    val enableBrightnessVolumeGestures: Boolean = true,
+    val enableHorizontalSeekGesture: Boolean = true,
+    val pipEnabled: Boolean = true,
+    val autoPipOnLeave: Boolean = true,
+    val defaultResizeMode: Int = 0,
+    val autoLandscapeWideVideos: Boolean = false,
+    val controlsTimeoutSeconds: Int = 3,
+    val rememberPlaybackPosition: Boolean = true,
+    val autoPlayNext: Boolean = true,
+    val backgroundAudioPlayback: Boolean = false,
+    val defaultAudioBoostPercent: Int = 100
+)
+
+@Serializable
 data class GlobalSettings(
     val language: AppLanguage = AppLanguage.AR,
     val defaultSaveMode: SaveMode = SaveMode.ASK_EVERY_TIME,
@@ -120,6 +142,7 @@ data class GlobalSettings(
     val useBrowserCookies: Boolean = true,
     val enableAudioLanguageSelection: Boolean = false,
     val ytDlpVersion: String = "2026.12.12 (bundled)",
+    val playerSettings: PlayerSettings = PlayerSettings(),
     val perSiteSettings: Map<SiteId, SiteSettings> = emptyMap()
 ) {
     fun settingsFor(siteId: SiteId, defaultQuality: Int, defaultFormat: OutputFormat): SiteSettings {
