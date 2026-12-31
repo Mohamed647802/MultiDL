@@ -59,6 +59,7 @@ import com.multidl.app.ui.components.stringsFor
 import com.multidl.app.ui.screens.BrowserBackController
 import com.multidl.app.ui.screens.BrowserSnifferScreen
 import com.multidl.app.ui.screens.DownloadsScreen
+import com.multidl.app.ui.screens.VideoPlayerScreen
 import com.multidl.app.ui.screens.HomeScreen
 import com.multidl.app.ui.screens.SettingsScreen
 import com.multidl.app.ui.screens.SiteWorkspaceScreen
@@ -150,6 +151,7 @@ private fun MultiDLRoot(
     val engineUpdateStatus by viewModel.engineUpdateStatus.collectAsState()
     val capturedStreams by viewModel.capturedStreams.collectAsState()
     val externalOpenCounter by viewModel.externalOpenCounter.collectAsState()
+    val playingTaskId by viewModel.playingTaskId.collectAsState()
 
     val strings = remember(settings.language) { stringsFor(settings.language) }
     val layoutDir = if (settings.language == AppLanguage.AR) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -169,6 +171,7 @@ private fun MultiDLRoot(
 
     fun stepBack() {
         when {
+            playingTaskId != null -> viewModel.closeBuiltInPlayer()
             pendingSave != null -> viewModel.dismissPendingSave()
             workspace.showSiteSettingsSheet -> viewModel.setShowSiteSettings(false)
             currentTab == AppTab.BROWSER && browserBackController.handleBack() -> Unit
@@ -374,6 +377,7 @@ private fun MultiDLRoot(
                         onCancel = viewModel.queueManager::cancelTask,
                         onRemove = viewModel.queueManager::removeTask,
                         onRename = { id, newName -> viewModel.queueManager.renameTaskFile(id, newName) },
+                        onPlayInApp = { task -> viewModel.openInBuiltInPlayer(task.id) },
                         onOpen = { task -> viewModel.storageManager.openFile(task.outputFileUri, task.outputFormat) },
                         onShare = { task -> viewModel.storageManager.shareFile(task.outputFileUri, task.outputFormat) },
                         onClearFinished = viewModel.queueManager::clearFinished,
@@ -468,6 +472,24 @@ private fun MultiDLRoot(
                     navigateTo(AppTab.DOWNLOADS)
                 },
                 onDismiss = viewModel::dismissPendingSave
+            )
+        }
+
+        // Fullscreen Built-in Media3 Video & Audio Player Overlay
+        val activePlayTask = remember(playingTaskId, tasks) {
+            playingTaskId?.let { id -> tasks.firstOrNull { it.id == id } }
+        }
+        if (activePlayTask != null) {
+            val playableQueue = remember(tasks) {
+                tasks.filter { it.status == DownloadStatus.COMPLETED && !it.outputFileUri.isNullOrBlank() }
+            }
+            VideoPlayerScreen(
+                initialTask = activePlayTask,
+                playlist = playableQueue.ifEmpty { listOf(activePlayTask) },
+                strings = strings,
+                onClose = { viewModel.closeBuiltInPlayer() },
+                onOpenExternal = { task -> viewModel.storageManager.openFile(task.outputFileUri, task.outputFormat) },
+                onShare = { task -> viewModel.storageManager.shareFile(task.outputFileUri, task.outputFormat) }
             )
         }
     }

@@ -148,7 +148,7 @@ fun stringsFor(language: AppLanguage): UiStrings {
         UiStrings(
             isArabic = true,
             appTitle = "حمّل الكل",
-            appSubtitle = "MultiDL v1.0.10 • محرك فوري بدون سيرفر",
+            appSubtitle = "MultiDL v1.0.11 • محرك فوري بدون سيرفر",
             navSites = "المواقع",
             navBrowser = "المتصفح",
             navDownloads = "التحميلات",
@@ -288,7 +288,7 @@ fun stringsFor(language: AppLanguage): UiStrings {
         UiStrings(
             isArabic = false,
             appTitle = "MultiDL",
-            appSubtitle = "v1.0.10 • Fast on-device engine",
+            appSubtitle = "v1.0.11 • Fast on-device engine",
             navSites = "Sites",
             navBrowser = "Browser",
             navDownloads = "Downloads",

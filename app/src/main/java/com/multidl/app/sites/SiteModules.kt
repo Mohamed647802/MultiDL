@@ -25,7 +25,7 @@ object YouTubeModule : SiteModule {
     override fun buildBaseOptions(settings: SiteSettings): List<Pair<String, String>> = listOf(
         "--geo-bypass" to "",
         "--no-check-certificates" to "",
-        "--extractor-args" to "youtube:skip=hls,translated_subs"
+        "--extractor-args" to "youtube:player_client=android_vr,ios;skip=hls,translated_subs"
     )
 
     override fun buildFormatSelector(

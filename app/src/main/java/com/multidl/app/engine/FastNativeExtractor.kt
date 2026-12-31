@@ -271,6 +271,8 @@ object FastNativeExtractor {
                     isExactSize = isExact,
                     directVideoUrl = directVideoUrl,
                     directAudioUrl = if (hasAudio) null else bestAudioUrl,
+                    expectedVideoBytes = videoBytes ?: 0L,
+                    expectedAudioBytes = if (hasAudio) 0L else (bestAudioBytes ?: 0L),
                     httpHeaders = headers
                 )
             }
@@ -297,6 +299,7 @@ object FastNativeExtractor {
                 isExactSize = bestAudioExact,
                 directVideoUrl = null,
                 directAudioUrl = bestAudioUrl,
+                expectedAudioBytes = bestAudioBytes ?: 0L,
                 httpHeaders = headers
             ),
             VideoFormatOption(

@@ -35,6 +35,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
 
@@ -231,7 +232,9 @@ class YtDlpEngine(private val context: Context) {
         ensureInitialized().getOrElse { return@withContext Result.failure(it) }
 
         val likelyPlaylist = SiteRegistry.isLikelyPlaylistUrl(url)
-        val cookiesFile = if (useBrowserCookies) BrowserCookieHelper.exportNetscapeCookiesFile(context, url) else null
+        val cookiesFile = if (useBrowserCookies && effectiveModule.id != SiteId.YOUTUBE) {
+            BrowserCookieHelper.exportNetscapeCookiesFile(context, url)
+        } else null
 
         val optionAttempts = mutableListOf<List<Pair<String, String>>>()
         val baseOpts = effectiveModule.buildBaseOptions(siteSettings)
@@ -286,14 +289,11 @@ class YtDlpEngine(private val context: Context) {
         if (isDirect) {
             val hlsResult = if (url.substringBefore('?').lowercase().endsWith(".m3u8")) {
                 parseHlsMasterPlaylist(url, effectiveModule, null, null, refererUrl)
-            } else {
-                null
-            }
+            } else null
             if (hlsResult != null) {
                 analysisCache[cacheKey] = CachedAnalysis(hlsResult, System.currentTimeMillis())
                 return@withContext Result.success(hlsResult)
             }
-
             val directRes = buildDirectStreamAnalysis(url, effectiveModule, null, null, refererUrl)
             analysisCache[cacheKey] = CachedAnalysis(directRes, System.currentTimeMillis())
             return@withContext Result.success(directRes)
@@ -385,9 +385,7 @@ class YtDlpEngine(private val context: Context) {
 
             val normalizedHtml = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
             val mediaRegex = Regex("https?://[^\\s\"'<>\\\\]+\\.(?:m3u8|mpd|mp4|webm|mov)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
-            mediaRegex.findAll(normalizedHtml).forEach { m ->
-                candidateUrls += m.value
-            }
+            mediaRegex.findAll(normalizedHtml).forEach { m -> candidateUrls += m.value }
 
             val bestDirect = candidateUrls.firstOrNull { it.substringBefore('?').endsWith(".m3u8", true) }
                 ?: candidateUrls.firstOrNull { it.substringBefore('?').endsWith(".mp4", true) }
@@ -524,10 +522,7 @@ class YtDlpEngine(private val context: Context) {
     }
 
     private fun decodeEscapedUrl(raw: String, baseUrl: String): String? {
-        val cleaned = raw.trim()
-            .replace("\\/", "/")
-            .replace("&amp;", "&")
-            .trim()
+        val cleaned = raw.trim().replace("\\/", "/").replace("&amp;", "&").trim()
         if (cleaned.isBlank() || cleaned.startsWith("javascript:") || cleaned.startsWith("data:")) return null
         return runCatching {
             when {
@@ -690,7 +685,6 @@ class YtDlpEngine(private val context: Context) {
                 }
                 val isExact = videoExactBytes != null && (hasAudio || bestAudioExact)
 
-                // Preserve direct HTTPS stream URLs for ALL platforms (TikTok, IG, FB, X, etc.) so FastParallelDownloader starts in <1s!
                 val directVideoUrl = if (isDirectHttpProtocol(f)) f["url"]?.jsonPrimitive?.contentOrNull else null
                 val directAudioUrl = if (hasAudio) null else bestAudioDirectUrl
                 val headers = extractHttpHeaders(f, refererUrl)
@@ -733,6 +727,8 @@ class YtDlpEngine(private val context: Context) {
                     isExactSize = isExact,
                     directVideoUrl = directVideoUrl,
                     directAudioUrl = directAudioUrl,
+                    expectedVideoBytes = videoBytes ?: 0L,
+                    expectedAudioBytes = if (hasAudio) 0L else (bestAudioSize ?: 0L),
                     httpHeaders = headers
                 )
             }
@@ -819,6 +815,7 @@ class YtDlpEngine(private val context: Context) {
                 estimatedTotalBytes = bestAudioBytes,
                 isExactSize = isExact,
                 directAudioUrl = directAudioUrl,
+                expectedAudioBytes = bestAudioBytes ?: 0L,
                 httpHeaders = headers
             ),
             VideoFormatOption(
@@ -837,6 +834,7 @@ class YtDlpEngine(private val context: Context) {
                 estimatedTotalBytes = bestAudioBytes?.let { (it * 1.15).toLong() },
                 isExactSize = false,
                 directAudioUrl = directAudioUrl,
+                expectedAudioBytes = bestAudioBytes ?: 0L,
                 httpHeaders = headers
             )
         )
@@ -854,6 +852,8 @@ class YtDlpEngine(private val context: Context) {
         isDirectStream: Boolean,
         directVideoUrl: String? = null,
         directAudioUrl: String? = null,
+        expectedVideoBytes: Long = 0L,
+        expectedAudioBytes: Long = 0L,
         httpHeaders: Map<String, String> = emptyMap(),
         refererUrl: String? = null,
         useBrowserCookies: Boolean = true,
@@ -865,26 +865,54 @@ class YtDlpEngine(private val context: Context) {
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!workDir.exists()) workDir.mkdirs()
 
-        // 1. INSTANT PURE-KOTLIN PARALLEL DOWNLOADER FOR ALL PLATFORMS (when direct URLs were extracted)
-        val canUseFastParallel = (!directVideoUrl.isNullOrBlank() || !directAudioUrl.isNullOrBlank()) &&
+        // 1. INSTANT PURE-KOTLIN PARALLEL DOWNLOADER FOR ALL PLATFORMS
+        var curVideoUrl = directVideoUrl
+        var curAudioUrl = directAudioUrl
+        var curVideoBytes = expectedVideoBytes
+        var curAudioBytes = expectedAudioBytes
+        var curHeaders = LinkedHashMap(httpHeaders)
+
+        // If YouTube task has no direct URLs yet (e.g. playlist item or retry), fetch fresh URLs in ~250ms!
+        if (siteModule.id == SiteId.YOUTUBE && curVideoUrl.isNullOrBlank() && curAudioUrl.isNullOrBlank() && !downloadSubtitles) {
+            val fresh = FastNativeExtractor.analyzeYouTubeFast(url, siteModule, siteSettings)
+            val matchOpt = if (outputFormat.isAudioOnly) {
+                fresh?.audioOptions?.firstOrNull { it.outputFormat == outputFormat } ?: fresh?.audioOptions?.firstOrNull()
+            } else {
+                val targetId = formatSelector.substringBefore('+').substringBefore('/')
+                fresh?.videoOptions?.firstOrNull { it.formatId == targetId } ?: fresh?.videoOptions?.firstOrNull()
+            }
+            if (matchOpt != null) {
+                curVideoUrl = matchOpt.directVideoUrl
+                curAudioUrl = matchOpt.directAudioUrl
+                curVideoBytes = matchOpt.expectedVideoBytes
+                curAudioBytes = matchOpt.expectedAudioBytes
+                curHeaders = LinkedHashMap(matchOpt.httpHeaders)
+            }
+        }
+
+        val canUseFastParallel = (!curVideoUrl.isNullOrBlank() || !curAudioUrl.isNullOrBlank()) &&
             !downloadSubtitles &&
-            !(directVideoUrl?.contains(".m3u8", true) == true) &&
-            !(directVideoUrl?.contains(".mpd", true) == true)
+            !(curVideoUrl?.contains(".m3u8", true) == true) &&
+            !(curVideoUrl?.contains(".mpd", true) == true)
 
         if (canUseFastParallel) {
-            val mergedHeaders = LinkedHashMap(httpHeaders)
-            if (!refererUrl.isNullOrBlank() && !mergedHeaders.containsKey("Referer")) {
-                mergedHeaders["Referer"] = refererUrl
-            }
-            if (useBrowserCookies && !mergedHeaders.containsKey("Cookie")) {
-                BrowserCookieHelper.getCookieHeaderForUrl(url)?.let { mergedHeaders["Cookie"] = it }
+            val isYoutube = siteModule.id == SiteId.YOUTUBE
+            if (!isYoutube) {
+                if (!refererUrl.isNullOrBlank() && !curHeaders.containsKey("Referer")) {
+                    curHeaders["Referer"] = refererUrl
+                }
+                if (useBrowserCookies && !curHeaders.containsKey("Cookie")) {
+                    BrowserCookieHelper.getCookieHeaderForUrl(url)?.let { curHeaders["Cookie"] = it }
+                }
             }
 
             val fastRes = fastDownloader.downloadAndAssemble(
-                videoUrl = directVideoUrl,
-                audioUrl = directAudioUrl,
+                videoUrl = curVideoUrl,
+                audioUrl = curAudioUrl,
+                expectedVideoBytes = curVideoBytes,
+                expectedAudioBytes = curAudioBytes,
                 outputFormat = outputFormat,
-                headers = mergedHeaders,
+                headers = curHeaders,
                 workDir = workDir,
                 trimStartSec = trimStartSec,
                 trimEndSec = trimEndSec,
@@ -892,16 +920,12 @@ class YtDlpEngine(private val context: Context) {
                 ensureFfmpegReady = { ensureInitialized() },
                 onProgress = onProgress
             )
-            if (fastRes.isSuccess) {
-                return@withContext fastRes
-            }
-            if (isCancelled()) {
-                return@withContext Result.failure(InterruptedException("Canceled"))
-            }
+            if (fastRes.isSuccess) return@withContext fastRes
+            if (isCancelled()) return@withContext Result.failure(InterruptedException("Canceled"))
             Log.w(tag, "Fast parallel downloader fallback to yt-dlp for $taskId: ${fastRes.exceptionOrNull()?.message}")
         }
 
-        // 2. YT-DLP FALLBACK / HLS / SUBTITLES PATH (Fixed: Connecting state + no fake Merging + safe aria2c)
+        // 2. YT-DLP FALLBACK / HLS / SUBTITLES PATH (Unified Monotonic Progress + Fast Client)
         onProgress(
             DownloadProgressUpdate(
                 progress = 0f,
@@ -925,10 +949,12 @@ class YtDlpEngine(private val context: Context) {
         }
 
         val speedRegex = Regex("at\\s+([\\d.]+\\s*[KMGTP]?i?B/s)")
+        val totalSizeRegex = Regex("of\\s+~?\\s*([\\d.]+)\\s*([KMGTP]?i?B)", RegexOption.IGNORE_CASE)
         val beforeFiles = workDir.listFiles()?.associateBy { it.name } ?: emptyMap()
+        val expectsTwoStreams = outputFormat == OutputFormat.MP4 && formatSelector.contains("+")
 
         var lastError: Throwable? = null
-        for (opts in optionAttempts) {
+        for ((attemptIdx, opts) in optionAttempts.withIndex()) {
             val result = runCatching {
                 val request = YoutubeDLRequest(normalizedUrl)
                 request.addOption("-o", template)
@@ -947,8 +973,11 @@ class YtDlpEngine(private val context: Context) {
                 if (!refererUrl.isNullOrBlank()) {
                     request.addOption("--referer", refererUrl)
                 }
-                if (cookiesFile != null && cookiesFile.exists()) {
-                    request.addOption("--cookies", cookiesFile.absolutePath)
+                // For YouTube, skip cookies on attempt 0 so android_vr runs at instant speed without JS decryption
+                val useCookiesThisAttempt = cookiesFile != null && cookiesFile.exists() &&
+                    (siteModule.id != SiteId.YOUTUBE || attemptIdx > 0)
+                if (useCookiesThisAttempt) {
+                    request.addOption("--cookies", cookiesFile!!.absolutePath)
                 }
 
                 if (downloadSubtitles) {
@@ -983,7 +1012,6 @@ class YtDlpEngine(private val context: Context) {
                     }
                 }
 
-                // Avoid aria2c on YouTube (causes 30s stalls/throttling) and HLS/DASH streams; use 8 connections elsewhere
                 val safeForAria2c = useAria2c && aria2cAvailable &&
                     siteModule.id != SiteId.YOUTUBE &&
                     !isDirectStream &&
@@ -1003,21 +1031,57 @@ class YtDlpEngine(private val context: Context) {
                     if (value.isEmpty()) request.addOption(flag) else request.addOption(flag, value)
                 }
 
+                // Track stream phase so progress is ALWAYS unified & monotonic (0->85 video, 85->98 audio, 99 merge)
+                var streamCount = 0
+                var maxOverallPct = 0f
+                var currentStreamTotal = 0L
+
                 val response = YoutubeDL.getInstance().execute(request, taskId) { progress, etaInSeconds, line ->
-                    val speedMatch = speedRegex.find(line)?.groupValues?.getOrNull(1).orEmpty()
-                    // Only report Merging on ACTUAL FFmpeg merger lines (never fake merging at 99.9% of video stream)
+                    if (line.contains("[download] Destination:", ignoreCase = true)) {
+                        streamCount++
+                        currentStreamTotal = 0L
+                    }
+                    val speedRaw = speedRegex.find(line)?.groupValues?.getOrNull(1).orEmpty()
+                    val speedClean = speedRaw.replace("MiB/s", "MB/s").replace("KiB/s", "KB/s").replace("GiB/s", "GB/s")
+                    totalSizeRegex.find(line)?.let { m ->
+                        val v = m.groupValues[1].toDoubleOrNull()
+                        val unit = m.groupValues[2].uppercase(Locale.US)
+                        if (v != null && v > 0.0) {
+                            currentStreamTotal = when {
+                                unit.startsWith("G") -> (v * 1024.0 * 1024.0 * 1024.0).toLong()
+                                unit.startsWith("M") -> (v * 1024.0 * 1024.0).toLong()
+                                unit.startsWith("K") -> (v * 1024.0).toLong()
+                                else -> v.toLong()
+                            }
+                        }
+                    }
+
                     val merging = line.contains("[Merger]", ignoreCase = true) ||
                         line.contains("[ExtractAudio]", ignoreCase = true) ||
                         line.contains("[VideoRemuxer]", ignoreCase = true) ||
                         line.contains("Merging formats", ignoreCase = true)
+
                     val safePct = if (progress.isFinite()) progress.coerceIn(0f, 100f) else 0f
+                    val mappedPct = when {
+                        merging -> 99f
+                        expectsTwoStreams && streamCount <= 1 -> safePct * 0.85f
+                        expectsTwoStreams && streamCount >= 2 -> 85f + (safePct * 0.13f)
+                        else -> safePct * 0.98f
+                    }
+                    if (mappedPct > maxOverallPct) maxOverallPct = mappedPct
+
+                    val estTotal = (expectedVideoBytes + expectedAudioBytes).takeIf { it > 0L } ?: currentStreamTotal
+                    val estDone = if (estTotal > 0L) ((maxOverallPct / 100f) * estTotal).toLong() else 0L
+
                     onProgress(
                         DownloadProgressUpdate(
-                            progress = safePct,
+                            progress = maxOverallPct,
                             etaSeconds = etaInSeconds,
-                            speedText = speedMatch,
+                            speedText = speedClean,
                             isMerging = merging,
-                            isConnecting = (safePct <= 0f && !merging && speedMatch.isBlank())
+                            isConnecting = (maxOverallPct <= 0f && !merging && speedClean.isBlank()),
+                            downloadedBytes = estDone,
+                            totalBytes = estTotal
                         )
                     )
                 }
@@ -1079,7 +1143,7 @@ class YtDlpEngine(private val context: Context) {
         val h = seconds / 3600
         val m = (seconds % 3600) / 60
         val s = seconds % 60
-        return String.format(java.util.Locale.US, "%02d:%02d:%02d", h, m, s)
+        return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
     }
 
     private fun scoreVideoFormat(

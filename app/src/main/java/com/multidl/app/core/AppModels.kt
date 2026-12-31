@@ -159,6 +159,8 @@ data class VideoFormatOption(
     val isExactSize: Boolean = false,
     val directVideoUrl: String? = null,
     val directAudioUrl: String? = null,
+    val expectedVideoBytes: Long = 0L,
+    val expectedAudioBytes: Long = 0L,
     val httpHeaders: Map<String, String> = emptyMap()
 )
 
@@ -228,6 +230,8 @@ data class DownloadTask(
     val isDirectStream: Boolean = false,
     val directVideoUrl: String? = null,
     val directAudioUrl: String? = null,
+    val expectedVideoBytes: Long = 0L,
+    val expectedAudioBytes: Long = 0L,
     val httpHeaders: Map<String, String> = emptyMap(),
     val refererUrl: String? = null,
     val downloadSubtitles: Boolean = false,

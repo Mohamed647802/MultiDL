@@ -104,7 +104,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _externalOpenCounter = MutableStateFlow(0L)
     val externalOpenCounter: StateFlow<Long> = _externalOpenCounter.asStateFlow()
 
+    private val _playingTaskId = MutableStateFlow<String?>(null)
+    val playingTaskId: StateFlow<String?> = _playingTaskId.asStateFlow()
+
+    private val confirmLock = Any()
     private var lastClipboardSeen: String? = null
+
+    fun openInBuiltInPlayer(taskId: String) {
+        _playingTaskId.value = taskId
+    }
+
+    fun closeBuiltInPlayer() {
+        _playingTaskId.value = null
+    }
 
     fun selectSite(siteId: SiteId, prefillUrl: String? = null, refererUrl: String? = null) {
         val module = SiteRegistry.byId(siteId)
@@ -457,6 +469,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isDirectStream = analysis.isDirectStream,
                     directVideoUrl = selectedOpt.directVideoUrl,
                     directAudioUrl = effectiveAudioUrl,
+                    expectedVideoBytes = selectedOpt.expectedVideoBytes,
+                    expectedAudioBytes = customTrack?.fileSizeBytes ?: selectedOpt.expectedAudioBytes,
                     httpHeaders = selectedOpt.httpHeaders,
                     refererUrl = analysis.refererUrl ?: state.refererUrl,
                     downloadSubtitles = state.downloadSubtitles,
@@ -574,8 +588,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun confirmPendingSave(makeAutomatic: Boolean, customFileName: String? = null) {
-        val req = _pendingSaveRequest.value ?: return
-        _pendingSaveRequest.value = null
+        val req = synchronized(confirmLock) {
+            val current = _pendingSaveRequest.value ?: return
+            _pendingSaveRequest.value = null
+            current
+        }
 
         viewModelScope.launch {
             runCatching {

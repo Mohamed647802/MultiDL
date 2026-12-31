@@ -19,12 +19,6 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
-/**
- * Pure-Kotlin high-speed parallel HTTP downloader for ALL platforms.
- * Eliminates the 20-35s Python/yt-dlp startup stall & "download-then-download" double progress bar
- * by downloading direct video & audio streams simultaneously with multi-chunk Range requests,
- * HTTP Range Resume support, unified 0-100% progress reporting, and fast single-pass FFmpeg remux/trim.
- */
 class FastParallelDownloader(private val context: Context) {
 
     private val tag = "MultiDL.FastDL"
@@ -34,6 +28,8 @@ class FastParallelDownloader(private val context: Context) {
     suspend fun downloadAndAssemble(
         videoUrl: String?,
         audioUrl: String?,
+        expectedVideoBytes: Long,
+        expectedAudioBytes: Long,
         outputFormat: OutputFormat,
         headers: Map<String, String>,
         workDir: File,
@@ -43,6 +39,8 @@ class FastParallelDownloader(private val context: Context) {
         ensureFfmpegReady: suspend () -> Unit,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
+        val videoFile = File(workDir, "fast_video.part")
+        val audioFile = File(workDir, "fast_audio.part")
         runCatching {
             if (!workDir.exists()) workDir.mkdirs()
 
@@ -57,7 +55,6 @@ class FastParallelDownloader(private val context: Context) {
                 throw IllegalStateException("No direct stream URLs available")
             }
 
-            // Signal "Connecting..." immediately so the UI never freezes on 0%
             onProgress(
                 DownloadProgressUpdate(
                     progress = 0f,
@@ -66,20 +63,22 @@ class FastParallelDownloader(private val context: Context) {
                     isMerging = false,
                     isConnecting = true,
                     downloadedBytes = 0L,
-                    totalBytes = 0L
+                    totalBytes = expectedVideoBytes.coerceAtLeast(0L) + expectedAudioBytes.coerceAtLeast(0L)
                 )
             )
 
-            // Probe exact sizes in parallel
-            val videoProbe = if (needsVideo) probeStream(videoUrl!!, headers) else StreamProbe(-1L, false)
-            val audioProbe = if (needsAudio && !effectiveAudioUrl.isNullOrBlank()) {
-                probeStream(effectiveAudioUrl, headers)
-            } else {
-                StreamProbe(0L, false)
+            val videoProbe = when {
+                !needsVideo -> StreamProbe(0L, false)
+                expectedVideoBytes > 0L -> StreamProbe(expectedVideoBytes, true)
+                else -> probeStream(videoUrl!!, sanitizeHeadersForUrl(videoUrl, headers))
+            }
+            val audioProbe = when {
+                !needsAudio || effectiveAudioUrl.isNullOrBlank() -> StreamProbe(0L, false)
+                expectedAudioBytes > 0L -> StreamProbe(expectedAudioBytes, true)
+                else -> probeStream(effectiveAudioUrl, sanitizeHeadersForUrl(effectiveAudioUrl, headers))
             }
 
-            val totalExpected = (videoProbe.contentLength.coerceAtLeast(0L)) +
-                (audioProbe.contentLength.coerceAtLeast(0L))
+            val totalExpected = videoProbe.contentLength.coerceAtLeast(0L) + audioProbe.contentLength.coerceAtLeast(0L)
 
             val downloadedCounter = AtomicLong(0L)
             val startTimeMs = System.currentTimeMillis()
@@ -87,17 +86,18 @@ class FastParallelDownloader(private val context: Context) {
             val lastSpeedBytes = AtomicLong(0L)
             val lastSpeedTimeMs = AtomicLong(startTimeMs)
             val cachedSpeedBps = AtomicLong(0L)
+            val maxPctTenths = AtomicLong(0L)
 
             fun emitProgress(force: Boolean = false) {
                 val now = System.currentTimeMillis()
                 val prev = lastEmitMs.get()
-                if (!force && now - prev < 220L) return
+                if (!force && now - prev < 200L) return
                 if (!lastEmitMs.compareAndSet(prev, now) && !force) return
 
                 val done = downloadedCounter.get()
                 val dt = (now - lastSpeedTimeMs.get()).coerceAtLeast(1L)
                 var speedBps = cachedSpeedBps.get().toDouble()
-                if (dt >= 500L) {
+                if (dt >= 450L) {
                     val dBytes = (done - lastSpeedBytes.get()).coerceAtLeast(0L)
                     val inst = dBytes * 1000.0 / dt
                     speedBps = if (speedBps <= 0.0) inst else (speedBps * 0.6 + inst * 0.4)
@@ -106,19 +106,23 @@ class FastParallelDownloader(private val context: Context) {
                     lastSpeedTimeMs.set(now)
                 }
 
-                val pct = if (totalExpected > 0L) {
-                    ((done.toDouble() / totalExpected.toDouble()) * 99.0).toFloat().coerceIn(0f, 99f)
-                } else {
-                    0f
-                }
+                val rawPct = if (totalExpected > 0L) {
+                    ((done.toDouble() / totalExpected.toDouble()) * 98.0).toFloat().coerceIn(0f, 98f)
+                } else 0f
+                val tenths = (rawPct * 10f).toLong()
+                val prevMax = maxPctTenths.get()
+                val monoPct = if (tenths >= prevMax) {
+                    maxPctTenths.set(tenths)
+                    rawPct
+                } else prevMax / 10f
+
                 val eta = if (totalExpected > 0L && speedBps > 1024.0) {
                     ((totalExpected - done).coerceAtLeast(0L) / speedBps).toLong()
-                } else {
-                    -1L
-                }
+                } else -1L
+
                 onProgress(
                     DownloadProgressUpdate(
-                        progress = pct,
+                        progress = monoPct,
                         etaSeconds = eta,
                         speedText = formatSpeed(speedBps),
                         isMerging = false,
@@ -129,19 +133,15 @@ class FastParallelDownloader(private val context: Context) {
                 )
             }
 
-            val videoFile = File(workDir, "fast_video.part")
-            val audioFile = File(workDir, "fast_audio.part")
-
-            // Download video & audio simultaneously in parallel coroutines!
             coroutineScope {
                 val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
                 if (needsVideo) {
                     jobs += async(Dispatchers.IO) {
-                        downloadSingleOrSegmented(
+                        downloadStreamSmart(
                             url = videoUrl!!,
                             destFile = videoFile,
                             probe = videoProbe,
-                            headers = headers,
+                            headers = sanitizeHeadersForUrl(videoUrl, headers),
                             downloadedCounter = downloadedCounter,
                             isCancelled = isCancelled,
                             onChunk = { emitProgress(false) }
@@ -150,11 +150,11 @@ class FastParallelDownloader(private val context: Context) {
                 }
                 if (needsAudio && !effectiveAudioUrl.isNullOrBlank()) {
                     jobs += async(Dispatchers.IO) {
-                        downloadSingleOrSegmented(
+                        downloadStreamSmart(
                             url = effectiveAudioUrl,
                             destFile = audioFile,
                             probe = audioProbe,
-                            headers = headers,
+                            headers = sanitizeHeadersForUrl(effectiveAudioUrl, headers),
                             downloadedCounter = downloadedCounter,
                             isCancelled = isCancelled,
                             onChunk = { emitProgress(false) }
@@ -164,12 +164,11 @@ class FastParallelDownloader(private val context: Context) {
                 jobs.awaitAll()
             }
 
-            if (isCancelled()) throw CancellationException("Download canceled")
+            if (isCancelled()) throw CancellationException("Canceled")
             emitProgress(force = true)
 
             val hasTrim = (trimStartSec != null && trimStartSec > 0L) || (trimEndSec != null && trimEndSec > 0L)
 
-            // Fast zero-copy path: already muxed MP4 with no separate audio and no trim
             if (outputFormat == OutputFormat.MP4 && needsVideo && !needsAudio && !hasTrim) {
                 val finalMp4 = File(workDir, "output_final.mp4")
                 if (finalMp4.exists()) finalMp4.delete()
@@ -180,7 +179,6 @@ class FastParallelDownloader(private val context: Context) {
                 return@runCatching finalMp4
             }
 
-            // Enter REAL Merging / Post-processing stage (FFmpeg)
             onProgress(
                 DownloadProgressUpdate(
                     progress = 99f,
@@ -195,7 +193,7 @@ class FastParallelDownloader(private val context: Context) {
 
             ensureFfmpegReady()
             val ffmpegPath = locateFfmpegBinary()
-                ?: throw IllegalStateException("FFmpeg binary not available for muxing")
+                ?: throw IllegalStateException("FFmpeg binary not available")
 
             val outFile = File(workDir, "output_final.${outputFormat.extension}")
             if (outFile.exists()) outFile.delete()
@@ -215,13 +213,35 @@ class FastParallelDownloader(private val context: Context) {
             if (!outFile.exists() || outFile.length() <= 0L) {
                 throw IllegalStateException("FFmpeg produced empty output file")
             }
-            videoFile.delete()
-            audioFile.delete()
+            cleanupPartFiles(workDir)
             outFile
+        }.onFailure { err ->
+            if (err !is CancellationException) {
+                Log.w(tag, "FastParallelDownloader failed: ${err.message}", err)
+                cleanupPartFiles(workDir)
+            }
         }
     }
 
-    private suspend fun downloadSingleOrSegmented(
+    private fun cleanupPartFiles(workDir: File) {
+        runCatching {
+            workDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("fast_") || f.name.endsWith(".done")) f.delete()
+            }
+        }
+    }
+
+    private fun isGoogleVideoUrl(url: String): Boolean =
+        url.contains("googlevideo.com", ignoreCase = true)
+
+    private fun sanitizeHeadersForUrl(url: String, headers: Map<String, String>): Map<String, String> {
+        if (!isGoogleVideoUrl(url)) return headers
+        val clean = LinkedHashMap<String, String>()
+        headers["User-Agent"]?.let { clean["User-Agent"] = it }
+        return clean
+    }
+
+    private suspend fun downloadStreamSmart(
         url: String,
         destFile: File,
         probe: StreamProbe,
@@ -231,8 +251,8 @@ class FastParallelDownloader(private val context: Context) {
         onChunk: () -> Unit
     ) {
         val totalLen = probe.contentLength
-        val existingLen = if (destFile.exists()) destFile.length() else 0L
         val markerFile = File(destFile.parentFile, "${destFile.name}.done")
+        val existingLen = if (destFile.exists()) destFile.length() else 0L
 
         if (markerFile.exists() && destFile.exists() && (totalLen <= 0L || existingLen == totalLen)) {
             downloadedCounter.addAndGet(existingLen)
@@ -240,36 +260,34 @@ class FastParallelDownloader(private val context: Context) {
             return
         }
 
-        // Use parallel 4-connection chunked Range download when starting fresh & size >= 3 MB & Range supported
-        val canUseParallel = existingLen == 0L && totalLen >= 3L * 1024L * 1024L &&
-            (probe.acceptsRanges || url.contains("googlevideo.com", ignoreCase = true))
+        val isYtCdn = isGoogleVideoUrl(url)
 
-        if (canUseParallel) {
-            val parallelOk = runCatching {
+        if (existingLen == 0L && totalLen >= 2L * 1024L * 1024L && (probe.acceptsRanges || isYtCdn)) {
+            val beforeBytes = downloadedCounter.get()
+            val parallelRes = runCatching {
                 downloadSegmented(
                     url = url,
                     destFile = destFile,
                     totalLen = totalLen,
+                    useQueryRange = isYtCdn,
                     headers = headers,
                     downloadedCounter = downloadedCounter,
                     isCancelled = isCancelled,
                     onChunk = onChunk
                 )
             }
-            if (parallelOk.isSuccess) {
+            if (parallelRes.isSuccess) {
                 markerFile.createNewFile()
                 return
             }
-            if (isCancelled() || parallelOk.exceptionOrNull() is CancellationException) {
+            if (isCancelled() || parallelRes.exceptionOrNull() is CancellationException) {
                 throw CancellationException("Canceled")
             }
-            // Fallback cleanly to single stream if Range segmented download failed
-            Log.w(tag, "Segmented fallback to single stream: ${parallelOk.exceptionOrNull()?.message}")
+            Log.w(tag, "Segmented fallback to single stream: ${parallelRes.exceptionOrNull()?.message}")
             if (destFile.exists()) destFile.delete()
-            downloadedCounter.set(0L)
+            downloadedCounter.set(beforeBytes)
         }
 
-        // Single-stream download with HTTP Range Resume support
         var resumeFrom = if (destFile.exists()) destFile.length() else 0L
         if (totalLen > 0L && resumeFrom >= totalLen) {
             downloadedCounter.addAndGet(resumeFrom)
@@ -278,7 +296,16 @@ class FastParallelDownloader(private val context: Context) {
             return
         }
 
-        val conn = openConnection(url, headers, rangeStart = if (resumeFrom > 0L) resumeFrom else null, rangeEnd = null)
+        val reqUrl = if (isYtCdn && resumeFrom > 0L && totalLen > 0L) {
+            appendQueryRange(url, resumeFrom, totalLen - 1)
+        } else url
+
+        val conn = openConnection(
+            rawUrl = reqUrl,
+            headers = headers,
+            rangeStart = if (!isYtCdn && resumeFrom > 0L) resumeFrom else null,
+            rangeEnd = null
+        )
         try {
             val code = conn.responseCode
             if (code == 416 && resumeFrom > 0L) {
@@ -287,15 +314,11 @@ class FastParallelDownloader(private val context: Context) {
                 onChunk()
                 return
             }
-            if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code for stream")
-            }
-            val append = (code == 206 && resumeFrom > 0L)
+            if (code !in 200..299) throw IllegalStateException("HTTP $code for stream")
+            val append = (resumeFrom > 0L && (code == 206 || isYtCdn))
             if (append) {
                 downloadedCounter.addAndGet(resumeFrom)
                 onChunk()
-            } else {
-                resumeFrom = 0L
             }
 
             conn.inputStream.use { input ->
@@ -323,17 +346,16 @@ class FastParallelDownloader(private val context: Context) {
         url: String,
         destFile: File,
         totalLen: Long,
+        useQueryRange: Boolean,
         headers: Map<String, String>,
         downloadedCounter: AtomicLong,
         isCancelled: () -> Boolean,
         onChunk: () -> Unit
     ) {
-        // Pre-allocate target file size
         RandomAccessFile(destFile, "rw").use { it.setLength(totalLen) }
 
         val workers = 4
-        // Keep chunk sizes <= 8 MB so YouTube googlevideo never throttles per-request bandwidth
-        val maxSubChunk = 8L * 1024L * 1024L
+        val maxSubChunk = 4L * 1024L * 1024L
         val sliceSize = (totalLen + workers - 1) / workers
 
         coroutineScope {
@@ -349,12 +371,20 @@ class FastParallelDownloader(private val context: Context) {
                             coroutineContext.ensureActive()
                             if (isCancelled()) throw CancellationException("Canceled")
                             val chunkEnd = minOf(end, cursor + maxSubChunk - 1)
-                            val conn = openConnection(url, headers, rangeStart = cursor, rangeEnd = chunkEnd)
+
+                            val chunkUrl = if (useQueryRange) appendQueryRange(url, cursor, chunkEnd) else url
+                            val conn = openConnection(
+                                rawUrl = chunkUrl,
+                                headers = headers,
+                                rangeStart = if (useQueryRange) null else cursor,
+                                rangeEnd = if (useQueryRange) null else chunkEnd
+                            )
                             try {
                                 val code = conn.responseCode
-                                if (code != 206 && !(code == 200 && cursor == 0L && chunkEnd == totalLen - 1)) {
-                                    throw IllegalStateException("Range HTTP $code")
-                                }
+                                val ok = if (useQueryRange) code in 200..299
+                                else code == 206 || (code == 200 && cursor == 0L && chunkEnd == totalLen - 1)
+                                if (!ok) throw IllegalStateException("Chunk HTTP $code")
+
                                 raf.seek(cursor)
                                 conn.inputStream.use { input ->
                                     val buf = ByteArray(64 * 1024)
@@ -378,6 +408,12 @@ class FastParallelDownloader(private val context: Context) {
             }
             jobs.awaitAll()
         }
+    }
+
+    private fun appendQueryRange(url: String, start: Long, end: Long): String {
+        val clean = url.replace(Regex("[&?]range=[^&]*"), "")
+        val sep = if (clean.contains("?")) "&" else "?"
+        return "${clean}${sep}range=$start-$end"
     }
 
     private fun probeStream(url: String, headers: Map<String, String>): StreamProbe {
@@ -406,13 +442,13 @@ class FastParallelDownloader(private val context: Context) {
         rangeStart: Long?,
         rangeEnd: Long?
     ): HttpURLConnection {
-        val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+        return (URL(rawUrl).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
-            connectTimeout = 12_000
-            readTimeout = 20_000
+            connectTimeout = 8_000
+            readTimeout = 15_000
             setRequestProperty("User-Agent", headers["User-Agent"] ?: defaultUa)
             setRequestProperty("Accept", "*/*")
-            setRequestProperty("Connection", "keep-alive")
+            setRequestProperty("Accept-Encoding", "identity")
             headers.forEach { (k, v) ->
                 if (!k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
                     setRequestProperty(k, v)
@@ -423,10 +459,12 @@ class FastParallelDownloader(private val context: Context) {
                 setRequestProperty("Range", rangeVal)
             }
         }
-        return conn
     }
 
     private fun locateFfmpegBinary(): String? {
+        val nativeLib = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        if (nativeLib.exists()) return nativeLib.absolutePath
+
         val baseDir = File(context.noBackupFilesDir, "youtubedl-android")
         if (baseDir.exists()) {
             val found = baseDir.walkTopDown().firstOrNull { f ->
@@ -437,8 +475,6 @@ class FastParallelDownloader(private val context: Context) {
                 return found.absolutePath
             }
         }
-        val nativeLib = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        if (nativeLib.exists()) return nativeLib.absolutePath
         return null
     }
 
@@ -455,16 +491,10 @@ class FastParallelDownloader(private val context: Context) {
         val hasStart = trimStartSec != null && trimStartSec > 0L
         val hasEnd = trimEndSec != null && trimEndSec > 0L
 
-        if (hasStart) {
-            args += listOf("-ss", trimStartSec.toString())
-        }
-        if (videoFile != null) {
-            args += listOf("-i", videoFile.absolutePath)
-        }
+        if (hasStart) args += listOf("-ss", trimStartSec.toString())
+        if (videoFile != null) args += listOf("-i", videoFile.absolutePath)
         if (audioFile != null) {
-            if (hasStart && videoFile != null) {
-                args += listOf("-ss", trimStartSec.toString())
-            }
+            if (hasStart && videoFile != null) args += listOf("-ss", trimStartSec.toString())
             args += listOf("-i", audioFile.absolutePath)
         }
         if (hasEnd) {
@@ -495,9 +525,9 @@ class FastParallelDownloader(private val context: Context) {
         val pb = ProcessBuilder(args).redirectErrorStream(true)
         val env = pb.environment()
         val libPaths = mutableListOf<String>()
-        val pkgDir = File(context.noBackupFilesDir, "youtubedl-android/packages")
-        if (pkgDir.exists()) {
-            pkgDir.walkTopDown().maxDepth(3).filter { it.isDirectory && it.name == "lib" }.forEach {
+        val ytdlRoot = File(context.noBackupFilesDir, "youtubedl-android")
+        if (ytdlRoot.exists()) {
+            ytdlRoot.walkTopDown().filter { it.isDirectory && (it.name == "lib" || it.name == "lib64") }.forEach {
                 libPaths += it.absolutePath
             }
         }

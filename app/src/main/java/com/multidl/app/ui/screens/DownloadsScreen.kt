@@ -2,6 +2,7 @@ package com.multidl.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -87,6 +88,7 @@ fun DownloadsScreen(
     onCancel: (String) -> Unit,
     onRemove: (taskId: String, deleteDeviceFile: Boolean) -> Unit,
     onRename: (taskId: String, newTitle: String) -> Unit,
+    onPlayInApp: (DownloadTask) -> Unit,
     onOpen: (DownloadTask) -> Unit,
     onShare: (DownloadTask) -> Unit,
     onClearFinished: () -> Unit,
@@ -218,6 +220,7 @@ fun DownloadsScreen(
                             renameCandidate = task
                             renameText = task.title
                         },
+                        onPlayInApp = { onPlayInApp(task) },
                         onOpen = { onOpen(task) },
                         onShare = { onShare(task) },
                         onCopyLink = {
@@ -311,6 +314,7 @@ private fun DownloadTaskCard(
     onCancel: () -> Unit,
     onRequestDelete: () -> Unit,
     onRequestRename: () -> Unit,
+    onPlayInApp: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
     onCopyLink: () -> Unit,
@@ -331,11 +335,14 @@ private fun DownloadTaskCard(
         DownloadStatus.CANCELED -> strings.statusCanceled to AppTextSecondary
     }
 
+    val canPlayInApp = task.status == DownloadStatus.COMPLETED && !task.outputFileUri.isNullOrBlank()
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = AppSurface,
         border = BorderStroke(1.dp, AppBorder),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (canPlayInApp) Modifier.clickable { onPlayInApp() } else Modifier)
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -469,8 +476,11 @@ private fun DownloadTaskCard(
                             }
                         }
                         DownloadStatus.COMPLETED -> {
+                            IconButton(onClick = onPlayInApp, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Play", tint = AppPrimary)
+                            }
                             IconButton(onClick = onOpen, modifier = Modifier.size(34.dp)) {
-                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = strings.open, tint = AppPrimary)
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = strings.open, tint = AppTextSecondary, modifier = Modifier.size(18.dp))
                             }
                             IconButton(onClick = onShare, modifier = Modifier.size(34.dp)) {
                                 Icon(Icons.Rounded.Share, contentDescription = strings.share, tint = AppSecondary)

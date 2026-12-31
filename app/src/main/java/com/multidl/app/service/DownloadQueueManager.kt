@@ -16,6 +16,7 @@ import com.multidl.app.engine.YtDlpEngine
 import com.multidl.app.sites.SiteRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +37,7 @@ class DownloadQueueManager(
     private val preferences: AppPreferencesRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dispatchLock = Any()
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val manuallyPausedIds = ConcurrentHashMap.newKeySet<String>()
     private val manuallyCanceledIds = ConcurrentHashMap.newKeySet<String>()
@@ -74,7 +76,6 @@ class DownloadQueueManager(
                 }
             }
             _tasks.value = restored
-            // Auto-clean orphan temp folders left by old failed/removed tasks
             val keepIds = restored.filter { it.status == DownloadStatus.PAUSED }.map { it.id }.toSet()
             storageManager.cleanupOrphanWorkDirs(keepIds)
         }
@@ -107,20 +108,18 @@ class DownloadQueueManager(
         }
     }
 
-    fun enqueue(task: DownloadTask) {
-        val normalizedTask = if (task.id.isBlank()) task.copy(id = UUID.randomUUID().toString()) else task
-        _tasks.update { listOf(normalizedTask) + it }
-        persistTasks()
-        ensureServiceRunning()
-        dispatchQueue()
-    }
+    fun enqueue(task: DownloadTask) = enqueueBatch(listOf(task))
 
     fun enqueueBatch(newTasks: List<DownloadTask>) {
         if (newTasks.isEmpty()) return
-        val normalized = newTasks.map { t ->
-            if (t.id.isBlank()) t.copy(id = UUID.randomUUID().toString()) else t
+        synchronized(dispatchLock) {
+            val existingIds = _tasks.value.mapTo(HashSet()) { it.id }
+            val normalized = newTasks
+                .map { t -> if (t.id.isBlank()) t.copy(id = UUID.randomUUID().toString()) else t }
+                .filter { existingIds.add(it.id) }
+            if (normalized.isEmpty()) return
+            _tasks.update { normalized + it }
         }
-        _tasks.update { normalized + it }
         persistTasks()
         ensureServiceRunning()
         dispatchQueue()
@@ -129,7 +128,9 @@ class DownloadQueueManager(
     fun pauseTask(taskId: String) {
         manuallyPausedIds.add(taskId)
         engine.cancelDownload(taskId)
-        activeJobs.remove(taskId)?.cancel()
+        synchronized(dispatchLock) {
+            activeJobs.remove(taskId)?.cancel()
+        }
         updateTask(taskId) {
             if (it.status == DownloadStatus.COMPLETED) it
             else it.copy(status = DownloadStatus.PAUSED, speedText = "", etaSeconds = -1L)
@@ -171,7 +172,9 @@ class DownloadQueueManager(
     fun cancelTask(taskId: String) {
         manuallyCanceledIds.add(taskId)
         engine.cancelDownload(taskId)
-        activeJobs.remove(taskId)?.cancel()
+        synchronized(dispatchLock) {
+            activeJobs.remove(taskId)?.cancel()
+        }
         storageManager.cleanupWorkDir(taskId)
         updateTask(taskId) {
             it.copy(
@@ -250,38 +253,54 @@ class DownloadQueueManager(
         persistTasks()
     }
 
+    /**
+     * Strictly synchronized queue dispatcher: atomically transitions QUEUED -> CONNECTING
+     * and inserts the Job into activeJobs BEFORE starting it, preventing any duplicate execution!
+     */
     private fun dispatchQueue() {
-        val maxConcurrent = currentSettings.maxConcurrentDownloads.coerceIn(1, 5)
-        while (activeJobs.size < maxConcurrent) {
-            val next = _tasks.value.lastOrNull {
-                it.status == DownloadStatus.QUEUED && !activeJobs.containsKey(it.id)
-            } ?: break
-            startTask(next)
+        val jobsToStart = mutableListOf<Job>()
+        synchronized(dispatchLock) {
+            val maxConcurrent = currentSettings.maxConcurrentDownloads.coerceIn(1, 5)
+            while (activeJobs.size < maxConcurrent) {
+                val next = _tasks.value.lastOrNull {
+                    it.status == DownloadStatus.QUEUED && !activeJobs.containsKey(it.id)
+                } ?: break
+
+                if (currentSettings.wifiOnlyDownloads && !isWifiConnected()) {
+                    updateTask(next.id) {
+                        it.copy(
+                            status = DownloadStatus.PAUSED,
+                            speedText = "",
+                            etaSeconds = -1L,
+                            errorMessage = if (isArabicLanguage())
+                                "بانتظار شبكة Wi-Fi (وضع الواي فاي فقط مفعّل)"
+                            else
+                                "Waiting for Wi-Fi (Wi-Fi Only mode enabled)"
+                        )
+                    }
+                    continue
+                }
+
+                manuallyPausedIds.remove(next.id)
+                manuallyCanceledIds.remove(next.id)
+
+                updateTask(next.id, persist = false) {
+                    it.copy(status = DownloadStatus.CONNECTING, errorMessage = null)
+                }
+
+                val job = createTaskJob(next)
+                activeJobs[next.id] = job
+                jobsToStart += job
+            }
+        }
+        if (jobsToStart.isNotEmpty()) {
+            ensureServiceRunning()
+            jobsToStart.forEach { it.start() }
         }
     }
 
-    private fun startTask(task: DownloadTask) {
-        if (currentSettings.wifiOnlyDownloads && !isWifiConnected()) {
-            updateTask(task.id) {
-                it.copy(
-                    status = DownloadStatus.PAUSED,
-                    speedText = "",
-                    etaSeconds = -1L,
-                    errorMessage = if (isArabicLanguage()) "بانتظار شبكة Wi-Fi (وضع الواي فاي فقط مفعّل)" else "Waiting for Wi-Fi (Wi-Fi Only mode enabled)"
-                )
-            }
-            return
-        }
-
-        manuallyPausedIds.remove(task.id)
-        manuallyCanceledIds.remove(task.id)
-        ensureServiceRunning()
-
-        updateTask(task.id) {
-            it.copy(status = DownloadStatus.CONNECTING, errorMessage = null)
-        }
-
-        val job = scope.launch {
+    private fun createTaskJob(task: DownloadTask): Job {
+        return scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val siteModule = SiteRegistry.byId(task.siteId)
                 val siteSettings = currentSettings.settingsFor(
@@ -306,6 +325,8 @@ class DownloadQueueManager(
                     isDirectStream = task.isDirectStream,
                     directVideoUrl = task.directVideoUrl,
                     directAudioUrl = task.directAudioUrl,
+                    expectedVideoBytes = task.expectedVideoBytes,
+                    expectedAudioBytes = task.expectedAudioBytes,
                     httpHeaders = task.httpHeaders,
                     refererUrl = task.refererUrl,
                     useBrowserCookies = currentSettings.useBrowserCookies,
@@ -351,7 +372,6 @@ class DownloadQueueManager(
                     targetFolderLabel = task.targetFolderLabel
                 ).getOrElse { throw it }
 
-                // Also publish any downloaded .srt subtitle files
                 if (task.downloadSubtitles) {
                     workDir.listFiles()?.filter { it.isFile && it.extension.equals("srt", true) }?.forEach { srt ->
                         storageManager.publishSubtitleFile(srt, task.title, task.targetFolderUri)
@@ -412,12 +432,12 @@ class DownloadQueueManager(
                     }
                 }
             } finally {
-                activeJobs.remove(task.id)
+                synchronized(dispatchLock) {
+                    activeJobs.remove(task.id)
+                }
                 dispatchQueue()
             }
         }
-
-        activeJobs[task.id] = job
     }
 
     private fun updateTask(taskId: String, persist: Boolean = true, transform: (DownloadTask) -> DownloadTask) {
