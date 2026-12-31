@@ -627,7 +627,7 @@ private fun VideoPlayerContent(
                         if (mode == GestureDragMode.UNDECIDED) {
                             if (abs(totalDx) > 16f || abs(totalDy) > 16f) {
                                 mode = if (abs(totalDx) > abs(totalDy)) {
-                                    if (playerSettings.horizontalSeekGestureEnabled) GestureDragMode.HORIZONTAL_SEEK
+                                    if (playerSettings.enableHorizontalSeekGesture) GestureDragMode.HORIZONTAL_SEEK
                                     else GestureDragMode.NONE
                                 } else {
                                     if (playerSettings.enableBrightnessVolumeGestures) {
