@@ -50,6 +50,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.multidl.app.core.AppLanguage
+import com.multidl.app.core.BrowserPreferences
+import com.multidl.app.core.CodecPreference
 import com.multidl.app.core.GlobalSettings
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.SaveMode
@@ -70,6 +72,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     settings: GlobalSettings,
+    browserPrefs: BrowserPreferences,
     strings: UiStrings,
     isUpdatingEngine: Boolean,
     engineUpdateStatus: String?,
@@ -82,10 +85,18 @@ fun SettingsScreen(
     onSetAria2c: (Boolean) -> Unit,
     onSetAutoRetry: (Int) -> Unit,
     onSetClipboardDetect: (Boolean) -> Unit,
+    onSetWifiOnly: (Boolean) -> Unit,
+    onSetUseBrowserCookies: (Boolean) -> Unit,
+    onSetEnableAudioLang: (Boolean) -> Unit,
+    onSetBrowserAdBlock: (Boolean) -> Unit,
+    onSetBrowserPopupBlock: (Boolean) -> Unit,
+    onClearBrowserData: () -> Unit,
+    onCleanTempFiles: () -> Unit,
     onUpdateSiteQuality: (SiteId, Int) -> Unit,
     onUpdateSiteFormat: (SiteId, OutputFormat) -> Unit,
     onUpdateSiteNoWatermark: (SiteId, Boolean) -> Unit,
     onUpdateSiteCompactSize: (SiteId, Boolean) -> Unit,
+    onUpdateSiteCodec: (SiteId, CodecPreference) -> Unit,
     onPickSiteFolder: (SiteId) -> Unit,
     onResetSiteFolder: (SiteId) -> Unit,
     onUpdateSiteSaveMode: (SiteId, SaveMode?) -> Unit
@@ -309,6 +320,87 @@ fun SettingsScreen(
                         colors = SwitchDefaults.colors(checkedThumbColor = AppSecondary, checkedTrackColor = AppSecondary.copy(alpha = 0.35f))
                     )
                 }
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(strings.wifiOnlyLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(strings.wifiOnlyDesc, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = settings.wifiOnlyDownloads,
+                        onCheckedChange = onSetWifiOnly,
+                        colors = SwitchDefaults.colors(checkedThumbColor = AppPrimary, checkedTrackColor = AppPrimary.copy(alpha = 0.35f))
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(strings.audioLangOptionLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(strings.audioLangOptionDesc, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = settings.enableAudioLanguageSelection,
+                        onCheckedChange = onSetEnableAudioLang,
+                        colors = SwitchDefaults.colors(checkedThumbColor = AppSecondary, checkedTrackColor = AppSecondary.copy(alpha = 0.35f))
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCleanTempFiles,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, AppBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(strings.cleanTempFiles, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // Smart Browser & Privacy Section (AdBlock + Popup Blocker + Cookies + Clear Cache)
+        item {
+            SettingsCard(
+                title = strings.settingsBrowserSection,
+                icon = Icons.Rounded.Tune,
+                accent = AppSecondary
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text(strings.adBlocker, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = browserPrefs.adBlockEnabled,
+                        onCheckedChange = onSetBrowserAdBlock,
+                        colors = SwitchDefaults.colors(checkedThumbColor = AppPrimary, checkedTrackColor = AppPrimary.copy(alpha = 0.35f))
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(strings.popupBlockLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(strings.popupBlockDesc, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = browserPrefs.popupBlockEnabled,
+                        onCheckedChange = onSetBrowserPopupBlock,
+                        colors = SwitchDefaults.colors(checkedThumbColor = AppPrimary, checkedTrackColor = AppPrimary.copy(alpha = 0.35f))
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(strings.browserCookiesLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(strings.browserCookiesDesc, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = settings.useBrowserCookies,
+                        onCheckedChange = onSetUseBrowserCookies,
+                        colors = SwitchDefaults.colors(checkedThumbColor = AppSecondary, checkedTrackColor = AppSecondary.copy(alpha = 0.35f))
+                    )
+                }
+                OutlinedButton(
+                    onClick = onClearBrowserData,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, AppBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(strings.clearCacheCookies, fontSize = 12.sp)
+                }
             }
         }
 
@@ -360,6 +452,7 @@ fun SettingsScreen(
             onUpdateFormat = { onUpdateSiteFormat(siteId, it) },
             onUpdateNoWatermark = { onUpdateSiteNoWatermark(siteId, it) },
             onUpdateCompactSize = { onUpdateSiteCompactSize(siteId, it) },
+            onUpdateCodec = { onUpdateSiteCodec(siteId, it) },
             onPickFolder = { onPickSiteFolder(siteId) },
             onResetFolder = { onResetSiteFolder(siteId) },
             onUpdateSaveMode = { onUpdateSiteSaveMode(siteId, it) }

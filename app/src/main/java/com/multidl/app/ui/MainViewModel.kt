@@ -9,6 +9,7 @@ import com.multidl.app.core.AppLanguage
 import com.multidl.app.core.BrowserBookmark
 import com.multidl.app.core.BrowserPreferences
 import com.multidl.app.core.BrowserTabState
+import com.multidl.app.core.CodecPreference
 import com.multidl.app.core.DownloadTask
 import com.multidl.app.core.GlobalSettings
 import com.multidl.app.core.MediaAnalysisResult
@@ -18,7 +19,9 @@ import com.multidl.app.core.SearchResultItem
 import com.multidl.app.core.SiteId
 import com.multidl.app.core.SiteSettings
 import com.multidl.app.core.VideoFormatOption
+import com.multidl.app.data.BrowserCookieHelper
 import com.multidl.app.sites.SiteRegistry
+import com.multidl.app.ui.components.formatBytes
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -32,18 +35,22 @@ data class PendingSaveRequest(
     val tasksToEnqueue: List<DownloadTask>,
     val preselectedFolderUri: String?,
     val preselectedFolderLabel: String,
-    val siteIdForOptionalOverride: SiteId?
+    val siteIdForOptionalOverride: SiteId?,
+    val editableTitle: String = "",
+    val isDuplicateWarning: Boolean = false
 )
 
 data class CapturedStream(
     val url: String,
     val label: String,
+    val refererUrl: String? = null,
     val timestampMillis: Long = System.currentTimeMillis()
 )
 
 data class WorkspaceState(
     val selectedSiteId: SiteId = SiteId.YOUTUBE,
     val urlInput: String = "",
+    val refererUrl: String? = null,
     val isAnalyzing: Boolean = false,
     val isSearching: Boolean = false,
     val analysisError: String? = null,
@@ -51,6 +58,11 @@ data class WorkspaceState(
     val searchResults: List<SearchResultItem> = emptyList(),
     val audioOnlyTabSelected: Boolean = false,
     val selectedFormatOptionId: String? = null,
+    val selectedAudioTrackId: String? = null,
+    val downloadSubtitles: Boolean = false,
+    val trimEnabled: Boolean = false,
+    val trimStartInput: String = "",
+    val trimEndInput: String = "",
     val showSiteSettingsSheet: Boolean = false
 )
 
@@ -89,14 +101,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _capturedStreams = MutableStateFlow<List<CapturedStream>>(emptyList())
     val capturedStreams: StateFlow<List<CapturedStream>> = _capturedStreams.asStateFlow()
 
+    private val _externalOpenCounter = MutableStateFlow(0L)
+    val externalOpenCounter: StateFlow<Long> = _externalOpenCounter.asStateFlow()
+
     private var lastClipboardSeen: String? = null
 
-    fun selectSite(siteId: SiteId, prefillUrl: String? = null) {
+    fun selectSite(siteId: SiteId, prefillUrl: String? = null, refererUrl: String? = null) {
         val module = SiteRegistry.byId(siteId)
         val siteCfg = settings.value.settingsFor(siteId, module.defaultQualityHeight, module.defaultFormat)
         _workspace.value = WorkspaceState(
             selectedSiteId = siteId,
             urlInput = prefillUrl ?: "",
+            refererUrl = refererUrl,
             audioOnlyTabSelected = siteCfg.defaultFormat.isAudioOnly
         )
         if (!prefillUrl.isNullOrBlank()) {
@@ -104,10 +120,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openUrlAutoDetected(rawUrl: String) {
+    fun openUrlAutoDetected(rawUrl: String, refererUrl: String? = null, fromExternalShare: Boolean = false) {
         val extracted = SiteRegistry.extractUrlsFromText(rawUrl).firstOrNull() ?: rawUrl.trim()
         val module = SiteRegistry.detectForUrl(extracted)
-        selectSite(module.id, prefillUrl = extracted)
+        selectSite(module.id, prefillUrl = extracted, refererUrl = refererUrl)
+        if (fromExternalShare) {
+            _externalOpenCounter.value = System.currentTimeMillis()
+        }
     }
 
     fun updateUrlInput(value: String) {
@@ -118,10 +137,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _workspace.update {
             it.copy(
                 urlInput = "",
+                refererUrl = null,
                 analysisResult = null,
                 searchResults = emptyList(),
                 analysisError = null,
-                selectedFormatOptionId = null
+                selectedFormatOptionId = null,
+                selectedAudioTrackId = null,
+                downloadSubtitles = false,
+                trimEnabled = false,
+                trimStartInput = "",
+                trimEndInput = ""
             )
         }
     }
@@ -151,6 +176,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectFormatOption(formatId: String) {
         _workspace.update { it.copy(selectedFormatOptionId = formatId) }
+    }
+
+    fun selectAudioTrack(trackFormatId: String?) {
+        _workspace.update { it.copy(selectedAudioTrackId = trackFormatId) }
+    }
+
+    fun setDownloadSubtitles(enabled: Boolean) {
+        _workspace.update { it.copy(downloadSubtitles = enabled) }
+    }
+
+    fun setTrimEnabled(enabled: Boolean) {
+        _workspace.update { it.copy(trimEnabled = enabled) }
+    }
+
+    fun setTrimStart(value: String) {
+        _workspace.update { it.copy(trimStartInput = value) }
+    }
+
+    fun setTrimEnd(value: String) {
+        _workspace.update { it.copy(trimEndInput = value) }
     }
 
     fun togglePlaylistEntry(index: Int) {
@@ -188,7 +233,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectSearchResult(item: SearchResultItem) {
-        _workspace.update { it.copy(urlInput = item.url, analysisError = null) }
+        _workspace.update { it.copy(urlInput = item.url, refererUrl = null, analysisError = null) }
         analyzeCurrentUrl()
     }
 
@@ -207,15 +252,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Extract clean URL even if user pasted share text like "Check out this video https://..."
         val extractedUrl = SiteRegistry.extractUrlsFromText(rawInput).firstOrNull()
         if (extractedUrl == null) {
-            // If user typed keywords (not a URL) in Generic or YouTube, perform Smart Video Search!
             if (state.selectedSiteId == SiteId.GENERIC || state.selectedSiteId == SiteId.YOUTUBE) {
                 runSmartSearch(rawInput)
                 return
             }
-            // Also check if user typed a bare domain like "vimeo.com/123"
             if (rawInput.contains(".") && !rawInput.contains(" ")) {
                 val withHttps = "https://$rawInput"
                 _workspace.update { it.copy(urlInput = withHttps) }
@@ -283,22 +325,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             detectedModule.defaultFormat
         )
 
-        _workspace.update { it.copy(isAnalyzing = true, isSearching = false, analysisError = null, analysisResult = null) }
+        _workspace.update {
+            it.copy(
+                isAnalyzing = true,
+                isSearching = false,
+                analysisError = null,
+                analysisResult = null,
+                selectedAudioTrackId = null,
+                downloadSubtitles = false,
+                trimEnabled = false
+            )
+        }
 
         viewModelScope.launch {
-            val result = container.engine.analyzeUrl(rawUrl, module, siteCfg)
+            val result = container.engine.analyzeUrl(
+                rawUrl = rawUrl,
+                siteModule = module,
+                siteSettings = siteCfg,
+                useBrowserCookies = settings.value.useBrowserCookies,
+                refererUrl = state.refererUrl
+            )
             result.onSuccess { analysis ->
                 val useAudioTab = siteCfg.defaultFormat.isAudioOnly && analysis.audioOptions.isNotEmpty()
                 val preferredOpt = pickPreferredOption(
                     if (useAudioTab) analysis.audioOptions else analysis.videoOptions,
                     siteCfg
                 )
+                val originalTrack = analysis.audioTracks.firstOrNull { it.isOriginal }
                 _workspace.update {
                     it.copy(
                         isAnalyzing = false,
                         analysisResult = analysis,
                         audioOnlyTabSelected = useAudioTab,
-                        selectedFormatOptionId = preferredOpt?.formatId
+                        selectedFormatOptionId = preferredOpt?.formatId,
+                        selectedAudioTrackId = originalTrack?.formatId
                     )
                 }
             }.onFailure { err ->
@@ -327,6 +387,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: options.first()
     }
 
+    private fun parseTimeSeconds(raw: String): Long? {
+        val clean = raw.trim()
+        if (clean.isBlank()) return null
+        val parts = clean.split(":").mapNotNull { it.trim().toLongOrNull() }
+        return when (parts.size) {
+            1 -> parts[0].takeIf { it >= 0L }
+            2 -> (parts[0] * 60L + parts[1]).takeIf { it >= 0L }
+            3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]).takeIf { it >= 0L }
+            else -> null
+        }
+    }
+
     fun requestStartDownloadFromAnalysis() {
         val state = _workspace.value
         val analysis = state.analysisResult ?: return
@@ -338,6 +410,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: optionsList.firstOrNull()
             ?: return
 
+        // Only override audio track if user explicitly enabled Audio Language Selection in Settings
+        val customTrack = if (settings.value.enableAudioLanguageSelection && !state.selectedAudioTrackId.isNullOrBlank()) {
+            analysis.audioTracks.firstOrNull { it.formatId == state.selectedAudioTrackId && !it.isOriginal }
+        } else null
+
+        val effectiveAudioUrl = customTrack?.directUrl ?: selectedOpt.directAudioUrl
+        val effectiveSelector = if (customTrack != null && !selectedOpt.isAudioOnly) {
+            "${selectedOpt.formatId}+${customTrack.formatId}/${selectedOpt.formatSelector}"
+        } else {
+            selectedOpt.formatSelector
+        }
+
+        val trimStart = if (state.trimEnabled) parseTimeSeconds(state.trimStartInput) else null
+        val trimEnd = if (state.trimEnabled) parseTimeSeconds(state.trimEndInput) else null
+
         val pendingTasks = if (analysis.isPlaylist && analysis.playlistEntries.isNotEmpty()) {
             analysis.playlistEntries.filter { it.selected }.map { entry ->
                 DownloadTask(
@@ -347,10 +434,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     siteId = analysis.siteId,
                     thumbnailUrl = entry.thumbnailUrl ?: analysis.thumbnailUrl,
                     qualityLabel = selectedOpt.label,
-                    formatSelector = selectedOpt.formatSelector,
+                    formatSelector = effectiveSelector,
                     outputFormat = selectedOpt.outputFormat,
                     preferNoWatermark = siteCfg.preferNoWatermark,
-                    isDirectStream = false
+                    isDirectStream = false,
+                    downloadSubtitles = state.downloadSubtitles,
+                    preferredCodec = siteCfg.effectiveCodec()
                 )
             }
         } else {
@@ -362,10 +451,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     siteId = analysis.siteId,
                     thumbnailUrl = analysis.thumbnailUrl,
                     qualityLabel = selectedOpt.label,
-                    formatSelector = selectedOpt.formatSelector,
+                    formatSelector = effectiveSelector,
                     outputFormat = selectedOpt.outputFormat,
                     preferNoWatermark = siteCfg.preferNoWatermark,
-                    isDirectStream = analysis.isDirectStream
+                    isDirectStream = analysis.isDirectStream,
+                    directVideoUrl = selectedOpt.directVideoUrl,
+                    directAudioUrl = effectiveAudioUrl,
+                    httpHeaders = selectedOpt.httpHeaders,
+                    refererUrl = analysis.refererUrl ?: state.refererUrl,
+                    downloadSubtitles = state.downloadSubtitles,
+                    trimStartSec = trimStart,
+                    trimEndSec = trimEnd,
+                    audioTrackFormatId = customTrack?.formatId,
+                    preferredCodec = siteCfg.effectiveCodec()
                 )
             )
         }
@@ -378,7 +476,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        initiateSaveFlow(pendingTasks, analysis.siteId)
+        val isDup = pendingTasks.size == 1 && queueManager.hasDuplicate(pendingTasks[0].url, pendingTasks[0].qualityLabel)
+        initiateSaveFlow(pendingTasks, analysis.siteId, isDuplicate = isDup)
     }
 
     fun importBatchFromText(content: String) {
@@ -398,7 +497,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 requestedHeight = siteCfg.defaultQualityHeight,
                 format = siteCfg.defaultFormat,
                 preferNoWatermark = siteCfg.preferNoWatermark,
-                preferCompactSize = siteCfg.preferCompactSize
+                preferCompactSize = siteCfg.preferCompactSize,
+                codecPreference = siteCfg.effectiveCodec()
             )
             val label = if (siteCfg.defaultFormat.isAudioOnly) {
                 siteCfg.defaultFormat.extension.uppercase()
@@ -416,14 +516,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 formatSelector = selector,
                 outputFormat = siteCfg.defaultFormat,
                 preferNoWatermark = siteCfg.preferNoWatermark,
-                isDirectStream = SiteRegistry.isDirectMediaUrl(url)
+                isDirectStream = SiteRegistry.isDirectMediaUrl(url),
+                preferredCodec = siteCfg.effectiveCodec()
             )
         }
 
-        initiateSaveFlow(tasksToQueue, null)
+        initiateSaveFlow(tasksToQueue, null, isDuplicate = false)
     }
 
-    private fun initiateSaveFlow(tasksToQueue: List<DownloadTask>, siteId: SiteId?) {
+    private fun initiateSaveFlow(tasksToQueue: List<DownloadTask>, siteId: SiteId?, isDuplicate: Boolean) {
         val global = settings.value
         val siteCfg = siteId?.let {
             val mod = SiteRegistry.byId(it)
@@ -431,7 +532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val effectiveSaveMode = siteCfg?.saveModeOverride ?: global.defaultSaveMode
 
-        if (effectiveSaveMode == SaveMode.AUTO_DEFAULT) {
+        if (effectiveSaveMode == SaveMode.AUTO_DEFAULT && !isDuplicate) {
             val folderUri = siteCfg?.customFolderUri ?: global.defaultFolderUri
             val folderLabel = siteCfg?.customFolderLabel ?: global.defaultFolderLabel
             val finalized = tasksToQueue.map {
@@ -451,7 +552,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 tasksToEnqueue = tasksToQueue,
                 preselectedFolderUri = suggestedUri,
                 preselectedFolderLabel = suggestedLabel,
-                siteIdForOptionalOverride = siteId
+                siteIdForOptionalOverride = siteId,
+                editableTitle = tasksToQueue.firstOrNull()?.title.orEmpty(),
+                isDuplicateWarning = isDuplicate
             )
         }
     }
@@ -466,11 +569,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetPendingSaveFolderToDefault() {
         _pendingSaveRequest.update { req ->
-            req?.copy(preselectedFolderUri = null, preselectedFolderLabel = "Download/MultiDL")
+            req?.copy(preselectedFolderUri = null, preselectedFolderLabel = "Movies/MultiDL")
         }
     }
 
-    fun confirmPendingSave(makeAutomatic: Boolean) {
+    fun confirmPendingSave(makeAutomatic: Boolean, customFileName: String? = null) {
         val req = _pendingSaveRequest.value ?: return
         _pendingSaveRequest.value = null
 
@@ -485,8 +588,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
-            val finalized = req.tasksToEnqueue.map {
-                it.copy(
+            val finalized = req.tasksToEnqueue.mapIndexed { idx, task ->
+                val title = if (idx == 0 && !customFileName.isNullOrBlank()) customFileName else task.title
+                task.copy(
+                    title = title,
                     targetFolderUri = req.preselectedFolderUri,
                     targetFolderLabel = req.preselectedFolderLabel
                 )
@@ -523,7 +628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetGlobalDefaultFolder() {
         viewModelScope.launch {
-            container.preferences.setDefaultSaveFolder(null, "Download/MultiDL", setAutoMode = false)
+            container.preferences.setDefaultSaveFolder(null, "Movies/MultiDL", setAutoMode = false)
         }
     }
 
@@ -551,6 +656,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setWifiOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.updateSettings { it.copy(wifiOnlyDownloads = enabled) }
+        }
+    }
+
+    fun setUseBrowserCookies(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.updateSettings { it.copy(useBrowserCookies = enabled) }
+        }
+    }
+
+    fun setEnableAudioLanguageSelection(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.updateSettings { it.copy(enableAudioLanguageSelection = enabled) }
+        }
+    }
+
     fun updateSiteDefaultQuality(siteId: SiteId, height: Int) {
         viewModelScope.launch {
             container.preferences.updateSiteSettings(siteId) { it.copy(defaultQualityHeight = height) }
@@ -571,7 +694,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSiteCompactSize(siteId: SiteId, enabled: Boolean) {
         viewModelScope.launch {
-            container.preferences.updateSiteSettings(siteId) { it.copy(preferCompactSize = enabled) }
+            container.preferences.updateSiteSettings(siteId) {
+                it.copy(
+                    preferCompactSize = enabled,
+                    codecPreference = if (enabled) CodecPreference.COMPACT_VP9 else CodecPreference.COMPATIBLE_H264
+                )
+            }
+        }
+    }
+
+    fun updateSiteCodecPreference(siteId: SiteId, codec: CodecPreference) {
+        viewModelScope.launch {
+            container.preferences.updateSiteSettings(siteId) {
+                it.copy(
+                    codecPreference = codec,
+                    preferCompactSize = (codec != CodecPreference.COMPATIBLE_H264)
+                )
+            }
         }
     }
 
@@ -593,7 +732,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Persistent Smart Multi-Tab Browser Actions
     fun saveBrowserTabs(tabs: List<BrowserTabState>, activeIndex: Int) {
         if (tabs.isEmpty()) return
         val safeIdx = activeIndex.coerceIn(0, tabs.lastIndex)
@@ -616,6 +754,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setBrowserPopupBlock(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { it.copy(popupBlockEnabled = enabled) }
+        }
+    }
+
     fun toggleBrowserBookmark(title: String, url: String) {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) return
@@ -629,6 +773,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 prefs.copy(bookmarks = updated.take(30))
             }
+        }
+    }
+
+    fun clearBrowserCacheAndCookies() {
+        BrowserCookieHelper.clearAllCookiesAndStorage()
+        emitToast(
+            if (settings.value.language == AppLanguage.AR) "تم مسح كاش وكوكيز المتصفح"
+            else "Browser cache & cookies cleared"
+        )
+    }
+
+    fun cleanTempFiles() {
+        viewModelScope.launch {
+            val freed = queueManager.cleanupTempFiles()
+            emitToast(
+                if (settings.value.language == AppLanguage.AR)
+                    "تم تنظيف الملفات المؤقتة (${formatBytes(freed)})"
+                else
+                    "Cleaned temp files (${formatBytes(freed)})"
+            )
         }
     }
 
@@ -649,7 +813,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun recordCapturedStream(url: String) {
+    fun recordCapturedStream(url: String, refererUrl: String? = null) {
         val clean = url.trim()
         if (clean.isBlank()) return
         _capturedStreams.update { list ->
@@ -667,7 +831,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else -> "VIDEO"
                 }
                 val host = SiteRegistry.detectForUrl(clean).badgeText
-                (listOf(CapturedStream(url = clean, label = "$host • $ext")) + list).take(30)
+                (listOf(CapturedStream(url = clean, label = "$host • $ext", refererUrl = refererUrl)) + list).take(30)
             }
         }
     }

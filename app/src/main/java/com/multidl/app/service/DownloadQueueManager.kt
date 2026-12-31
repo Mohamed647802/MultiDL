@@ -2,7 +2,11 @@ package com.multidl.app.service
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import androidx.core.content.ContextCompat
+import com.multidl.app.core.AppLanguage
 import com.multidl.app.core.DownloadStatus
 import com.multidl.app.core.DownloadTask
 import com.multidl.app.core.GlobalSettings
@@ -42,18 +46,24 @@ class DownloadQueueManager(
     @Volatile
     private var currentSettings: GlobalSettings = GlobalSettings()
 
+    fun isArabicLanguage(): Boolean = currentSettings.language == AppLanguage.AR
+
     init {
         scope.launch {
             preferences.settingsFlow.collect { settings ->
                 currentSettings = settings
-                dispatchQueue()
+                if (settings.wifiOnlyDownloads && !isWifiConnected()) {
+                    pauseAllActive()
+                } else {
+                    dispatchQueue()
+                }
             }
         }
         scope.launch {
             val saved = runCatching { preferences.tasksFlow.first() }.getOrDefault(emptyList())
-            // Restore interrupted active/queued downloads as PAUSED so cold startup never triggers background FGS crashes
             val restored = saved.map { task ->
                 if (task.status == DownloadStatus.DOWNLOADING ||
+                    task.status == DownloadStatus.CONNECTING ||
                     task.status == DownloadStatus.MERGING ||
                     task.status == DownloadStatus.ANALYZING ||
                     task.status == DownloadStatus.QUEUED
@@ -64,6 +74,36 @@ class DownloadQueueManager(
                 }
             }
             _tasks.value = restored
+            // Auto-clean orphan temp folders left by old failed/removed tasks
+            val keepIds = restored.filter { it.status == DownloadStatus.PAUSED }.map { it.id }.toSet()
+            storageManager.cleanupOrphanWorkDirs(keepIds)
+        }
+    }
+
+    fun isWifiConnected(): Boolean {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val net = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(net) ?: return false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            } else {
+                @Suppress("DEPRECATION")
+                cm.activeNetworkInfo?.type == ConnectivityManager.TYPE_WIFI
+            }
+        }.getOrDefault(true)
+    }
+
+    fun hasDuplicate(url: String, qualityLabel: String): Boolean {
+        val clean = url.trim()
+        return _tasks.value.any {
+            it.url.trim() == clean &&
+                it.qualityLabel == qualityLabel &&
+                (it.status == DownloadStatus.COMPLETED ||
+                    it.status == DownloadStatus.DOWNLOADING ||
+                    it.status == DownloadStatus.CONNECTING ||
+                    it.status == DownloadStatus.QUEUED)
         }
     }
 
@@ -143,16 +183,58 @@ class DownloadQueueManager(
         dispatchQueue()
     }
 
-    fun removeTask(taskId: String) {
+    fun removeTask(taskId: String, deleteDeviceFile: Boolean = false) {
+        val target = _tasks.value.firstOrNull { it.id == taskId }
         cancelTask(taskId)
         _tasks.update { list -> list.filterNot { it.id == taskId } }
         persistTasks()
+        if (deleteDeviceFile && target != null) {
+            scope.launch {
+                storageManager.deletePublishedFile(target.outputFileUri, target.outputFilePath)
+            }
+        }
+    }
+
+    fun renameTaskFile(taskId: String, newTitle: String, onDone: (Boolean) -> Unit = {}) {
+        val target = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        val trimmed = newTitle.trim()
+        if (trimmed.isBlank()) return
+        scope.launch {
+            val res = storageManager.renamePublishedFile(
+                uriString = target.outputFileUri,
+                absolutePath = target.outputFilePath,
+                newTitle = trimmed,
+                outputFormat = target.outputFormat
+            )
+            res.onSuccess { (newUri, newPath) ->
+                updateTask(taskId) {
+                    it.copy(title = trimmed, outputFileUri = newUri, outputFilePath = newPath)
+                }
+                onDone(true)
+            }.onFailure {
+                onDone(false)
+            }
+        }
+    }
+
+    fun cleanupTempFiles(): Long {
+        val activeIds = _tasks.value
+            .filter {
+                it.status == DownloadStatus.DOWNLOADING ||
+                    it.status == DownloadStatus.CONNECTING ||
+                    it.status == DownloadStatus.MERGING ||
+                    it.status == DownloadStatus.PAUSED
+            }
+            .map { it.id }
+            .toSet()
+        return storageManager.cleanupOrphanWorkDirs(activeIds)
     }
 
     fun pauseAllActive() {
         _tasks.value
             .filter {
                 it.status == DownloadStatus.QUEUED ||
+                    it.status == DownloadStatus.CONNECTING ||
                     it.status == DownloadStatus.DOWNLOADING ||
                     it.status == DownloadStatus.MERGING
             }
@@ -179,12 +261,24 @@ class DownloadQueueManager(
     }
 
     private fun startTask(task: DownloadTask) {
+        if (currentSettings.wifiOnlyDownloads && !isWifiConnected()) {
+            updateTask(task.id) {
+                it.copy(
+                    status = DownloadStatus.PAUSED,
+                    speedText = "",
+                    etaSeconds = -1L,
+                    errorMessage = if (isArabicLanguage()) "بانتظار شبكة Wi-Fi (وضع الواي فاي فقط مفعّل)" else "Waiting for Wi-Fi (Wi-Fi Only mode enabled)"
+                )
+            }
+            return
+        }
+
         manuallyPausedIds.remove(task.id)
         manuallyCanceledIds.remove(task.id)
         ensureServiceRunning()
 
         updateTask(task.id) {
-            it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null)
+            it.copy(status = DownloadStatus.CONNECTING, errorMessage = null)
         }
 
         val job = scope.launch {
@@ -194,7 +288,10 @@ class DownloadQueueManager(
                     task.siteId,
                     siteModule.defaultQualityHeight,
                     siteModule.defaultFormat
-                ).copy(preferNoWatermark = task.preferNoWatermark)
+                ).copy(
+                    preferNoWatermark = task.preferNoWatermark,
+                    codecPreference = task.preferredCodec
+                )
 
                 val workDir = storageManager.workDirForTask(task.id)
                 val dlResult = engine.downloadToWorkDir(
@@ -206,13 +303,29 @@ class DownloadQueueManager(
                     siteSettings = siteSettings,
                     workDir = workDir,
                     useAria2c = currentSettings.useAria2cAccelerator,
-                    isDirectStream = task.isDirectStream
+                    isDirectStream = task.isDirectStream,
+                    directVideoUrl = task.directVideoUrl,
+                    directAudioUrl = task.directAudioUrl,
+                    httpHeaders = task.httpHeaders,
+                    refererUrl = task.refererUrl,
+                    useBrowserCookies = currentSettings.useBrowserCookies,
+                    downloadSubtitles = task.downloadSubtitles,
+                    trimStartSec = task.trimStartSec,
+                    trimEndSec = task.trimEndSec,
+                    isCancelled = { manuallyPausedIds.contains(task.id) || manuallyCanceledIds.contains(task.id) }
                 ) { prog ->
                     if (!manuallyPausedIds.contains(task.id) && !manuallyCanceledIds.contains(task.id)) {
+                        val nextStatus = when {
+                            prog.isMerging -> DownloadStatus.MERGING
+                            prog.isConnecting -> DownloadStatus.CONNECTING
+                            else -> DownloadStatus.DOWNLOADING
+                        }
                         updateTask(task.id, persist = false) { current ->
                             current.copy(
-                                status = if (prog.isMerging) DownloadStatus.MERGING else DownloadStatus.DOWNLOADING,
+                                status = nextStatus,
                                 progress = prog.progress,
+                                downloadedBytes = if (prog.downloadedBytes > 0L) prog.downloadedBytes else current.downloadedBytes,
+                                totalBytes = if (prog.totalBytes > 0L) prog.totalBytes else current.totalBytes,
                                 speedText = prog.speedText,
                                 etaSeconds = prog.etaSeconds
                             )
@@ -238,24 +351,33 @@ class DownloadQueueManager(
                     targetFolderLabel = task.targetFolderLabel
                 ).getOrElse { throw it }
 
+                // Also publish any downloaded .srt subtitle files
+                if (task.downloadSubtitles) {
+                    workDir.listFiles()?.filter { it.isFile && it.extension.equals("srt", true) }?.forEach { srt ->
+                        storageManager.publishSubtitleFile(srt, task.title, task.targetFolderUri)
+                    }
+                }
+
                 storageManager.cleanupWorkDir(task.id)
 
-                updateTask(task.id) {
-                    it.copy(
-                        status = DownloadStatus.COMPLETED,
-                        progress = 100f,
-                        speedText = "",
-                        etaSeconds = 0L,
-                        outputFileUri = published.uriString,
-                        outputFilePath = published.absolutePath,
-                        targetFolderLabel = published.displayFolderLabel,
-                        outputFileSizeBytes = published.sizeBytes,
-                        completedAtMillis = System.currentTimeMillis(),
-                        errorMessage = null
-                    )
-                }
+                val completedTask = task.copy(
+                    status = DownloadStatus.COMPLETED,
+                    progress = 100f,
+                    downloadedBytes = published.sizeBytes,
+                    totalBytes = published.sizeBytes,
+                    speedText = "",
+                    etaSeconds = 0L,
+                    outputFileUri = published.uriString,
+                    outputFilePath = published.absolutePath,
+                    targetFolderLabel = published.displayFolderLabel,
+                    outputFileSizeBytes = published.sizeBytes,
+                    completedAtMillis = System.currentTimeMillis(),
+                    errorMessage = null
+                )
+                updateTask(task.id) { completedTask }
+                DownloadForegroundService.showCompletedNotification(context, completedTask, isArabicLanguage())
             } catch (_: CancellationException) {
-                // Handled by pause/cancel methods
+                // Handled by pause/cancel
             } catch (e: Throwable) {
                 if (manuallyPausedIds.contains(task.id) || manuallyCanceledIds.contains(task.id)) {
                     return@launch
@@ -271,17 +393,21 @@ class DownloadQueueManager(
                             retryCount = it.retryCount + 1,
                             speedText = "",
                             etaSeconds = -1L,
-                            errorMessage = "Retrying (${it.retryCount + 1}/$maxRetries)..."
+                            errorMessage = if (isArabicLanguage())
+                                "إعادة المحاولة (${it.retryCount + 1}/$maxRetries)..."
+                            else
+                                "Retrying (${it.retryCount + 1}/$maxRetries)..."
                         )
                     }
                     delay(2000)
                 } else {
+                    storageManager.cleanupWorkDir(task.id)
                     updateTask(task.id) {
                         it.copy(
                             status = DownloadStatus.FAILED,
                             speedText = "",
                             etaSeconds = -1L,
-                            errorMessage = (e.message ?: e.javaClass.simpleName).take(220)
+                            errorMessage = (e.message ?: e.javaClass.simpleName).take(350)
                         )
                     }
                 }

@@ -62,12 +62,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.multidl.app.core.CodecPreference
 import com.multidl.app.core.GlobalSettings
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.SaveMode
@@ -104,6 +106,11 @@ fun SiteWorkspaceScreen(
     onOpenBrowserSniffer: () -> Unit,
     onSelectAudioTab: (Boolean) -> Unit,
     onSelectFormat: (String) -> Unit,
+    onSelectAudioTrack: (String?) -> Unit,
+    onSetDownloadSubtitles: (Boolean) -> Unit,
+    onSetTrimEnabled: (Boolean) -> Unit,
+    onSetTrimStart: (String) -> Unit,
+    onSetTrimEnd: (String) -> Unit,
     onTogglePlaylistEntry: (Int) -> Unit,
     onSelectAllPlaylist: (Boolean) -> Unit,
     onStartDownload: () -> Unit,
@@ -113,6 +120,7 @@ fun SiteWorkspaceScreen(
     onUpdateSiteFormat: (SiteId, OutputFormat) -> Unit,
     onUpdateSiteNoWatermark: (SiteId, Boolean) -> Unit,
     onUpdateSiteCompactSize: (SiteId, Boolean) -> Unit,
+    onUpdateSiteCodec: (SiteId, CodecPreference) -> Unit,
     onPickSiteFolder: (SiteId) -> Unit,
     onResetSiteFolder: (SiteId) -> Unit,
     onUpdateSiteSaveMode: (SiteId, SaveMode?) -> Unit
@@ -122,6 +130,7 @@ fun SiteWorkspaceScreen(
     val accent = Color(module.accentColorHex)
     val secondary = Color(module.secondaryColorHex)
     val clipboardManager = LocalClipboardManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val supportsSmartSearch = module.id == SiteId.GENERIC || module.id == SiteId.YOUTUBE
     val isBusy = state.isAnalyzing || state.isSearching
 
@@ -211,7 +220,7 @@ fun SiteWorkspaceScreen(
                             },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = { if (!isBusy) onAnalyze() }),
+                            keyboardActions = KeyboardActions(onSearch = { if (!isBusy) { keyboardController?.hide(); onAnalyze() } }),
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = accent,
@@ -272,7 +281,7 @@ fun SiteWorkspaceScreen(
                         }
 
                         Button(
-                            onClick = onAnalyze,
+                            onClick = { keyboardController?.hide(); onAnalyze() },
                             enabled = !isBusy,
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -490,6 +499,77 @@ fun SiteWorkspaceScreen(
                                 }
                             }
 
+                            // Optional Audio Track Picker (ONLY shown when enabled in Settings & multi-language video)
+                            if (settings.enableAudioLanguageSelection && analysis.audioTracks.size > 1 && !analysis.isPlaylist) {
+                                Text(strings.audioTrackLabel, style = MaterialTheme.typography.titleMedium, fontSize = 13.sp)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    analysis.audioTracks.forEach { track ->
+                                        FilterChip(
+                                            selected = state.selectedAudioTrackId == track.formatId,
+                                            onClick = { onSelectAudioTrack(track.formatId) },
+                                            label = { Text(track.label, fontSize = 11.sp) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = accent.copy(alpha = 0.22f),
+                                                selectedLabelColor = accent
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Optional Subtitles & Trim by Time
+                            if (!analysis.isPlaylist) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(strings.trimVideoLabel, style = MaterialTheme.typography.bodySmall, color = AppTextPrimary)
+                                    Switch(
+                                        checked = state.trimEnabled,
+                                        onCheckedChange = onSetTrimEnabled,
+                                        colors = SwitchDefaults.colors(checkedThumbColor = accent)
+                                    )
+                                }
+                                if (state.trimEnabled) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedTextField(
+                                            value = state.trimStartInput,
+                                            onValueChange = onSetTrimStart,
+                                            placeholder = { Text(strings.trimStartHint, fontSize = 12.sp) },
+                                            singleLine = true,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = state.trimEndInput,
+                                            onValueChange = onSetTrimEnd,
+                                            placeholder = { Text(strings.trimEndHint, fontSize = 12.sp) },
+                                            singleLine = true,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                                if (analysis.hasSubtitles) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(strings.downloadSubsLabel, style = MaterialTheme.typography.bodySmall, color = AppTextPrimary)
+                                        Switch(
+                                            checked = state.downloadSubtitles,
+                                            onCheckedChange = onSetDownloadSubtitles,
+                                            colors = SwitchDefaults.colors(checkedThumbColor = accent)
+                                        )
+                                    }
+                                }
+                            }
+
                             val selectedCount = if (analysis.isPlaylist) analysis.playlistEntries.count { it.selected } else 1
                             Button(
                                 onClick = onStartDownload,
@@ -580,6 +660,7 @@ fun SiteWorkspaceScreen(
             onUpdateFormat = { onUpdateSiteFormat(module.id, it) },
             onUpdateNoWatermark = { onUpdateSiteNoWatermark(module.id, it) },
             onUpdateCompactSize = { onUpdateSiteCompactSize(module.id, it) },
+            onUpdateCodec = { onUpdateSiteCodec(module.id, it) },
             onPickFolder = { onPickSiteFolder(module.id) },
             onResetFolder = { onResetSiteFolder(module.id) },
             onUpdateSaveMode = { onUpdateSiteSaveMode(module.id, it) }
@@ -648,6 +729,7 @@ fun SiteSettingsDialog(
     onUpdateFormat: (OutputFormat) -> Unit,
     onUpdateNoWatermark: (Boolean) -> Unit,
     onUpdateCompactSize: (Boolean) -> Unit,
+    onUpdateCodec: (CodecPreference) -> Unit,
     onPickFolder: () -> Unit,
     onResetFolder: () -> Unit,
     onUpdateSaveMode: (SaveMode?) -> Unit
@@ -707,19 +789,27 @@ fun SiteSettingsDialog(
                 }
 
                 if (module.supportsCompactSizeOption) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
+                    Text(text = strings.codecPrefLabel, style = MaterialTheme.typography.titleMedium, fontSize = 14.sp)
+                    val activeCodec = siteSettings.effectiveCodec()
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(strings.compactSizeLabel, style = MaterialTheme.typography.titleMedium, fontSize = 14.sp)
-                            Text(strings.compactSizeDesc, style = MaterialTheme.typography.bodySmall)
+                        listOf(
+                            CodecPreference.COMPACT_VP9 to strings.codecVp9,
+                            CodecPreference.SMALLEST_AV1 to strings.codecAv1,
+                            CodecPreference.COMPATIBLE_H264 to strings.codecH264
+                        ).forEach { (pref, label) ->
+                            FilterChip(
+                                selected = activeCodec == pref,
+                                onClick = { onUpdateCodec(pref) },
+                                label = { Text(label, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = accent.copy(alpha = 0.22f),
+                                    selectedLabelColor = accent
+                                )
+                            )
                         }
-                        Switch(
-                            checked = siteSettings.preferCompactSize,
-                            onCheckedChange = onUpdateCompactSize,
-                            colors = SwitchDefaults.colors(checkedThumbColor = accent, checkedTrackColor = accent.copy(alpha = 0.35f))
-                        )
                     }
                 }
 

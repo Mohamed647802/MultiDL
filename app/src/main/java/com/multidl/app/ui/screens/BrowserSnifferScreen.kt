@@ -131,10 +131,12 @@ fun BrowserSnifferScreen(
     onSaveTabs: (List<BrowserTabState>, Int) -> Unit,
     onSetDesktopMode: (Boolean) -> Unit,
     onSetAdBlock: (Boolean) -> Unit,
+    onSetPopupBlock: (Boolean) -> Unit,
+    onClearCacheAndCookies: () -> Unit,
     onToggleBookmark: (title: String, url: String) -> Unit,
-    onStreamDetected: (String) -> Unit,
+    onStreamDetected: (url: String, refererUrl: String?) -> Unit,
     onClearCaptured: () -> Unit,
-    onSendToDownloader: (String) -> Unit,
+    onSendToDownloader: (url: String, refererUrl: String?) -> Unit,
     onToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -178,8 +180,10 @@ fun BrowserSnifferScreen(
     val webViews = remember { mutableStateMapOf<String, WebView>() }
     val desktopModeRef = remember { mutableStateOf(browserPrefs.desktopMode) }
     val adBlockRef = remember { mutableStateOf(browserPrefs.adBlockEnabled) }
+    val popupBlockRef = remember { mutableStateOf(browserPrefs.popupBlockEnabled) }
     desktopModeRef.value = browserPrefs.desktopMode
     adBlockRef.value = browserPrefs.adBlockEnabled
+    popupBlockRef.value = browserPrefs.popupBlockEnabled
 
     fun persistNow() {
         onSaveTabs(tabs.toList(), activeTabIndex)
@@ -189,8 +193,9 @@ fun BrowserSnifferScreen(
         wv?.evaluateJavascript(JS_VIDEO_SCANNER) { raw ->
             if (!raw.isNullOrBlank() && raw != "null") {
                 val cleaned = raw.trim('"').replace("\\\"", "\"").replace("\\/", "/")
+                val pageRef = wv.url
                 Regex("https?://[^\"\\]\\s]+").findAll(cleaned).forEach { m ->
-                    onStreamDetected(m.value)
+                    onStreamDetected(m.value, pageRef)
                 }
             }
         }
@@ -202,6 +207,7 @@ fun BrowserSnifferScreen(
             initialUrl = tab.url,
             desktopModeProvider = { desktopModeRef.value },
             adBlockProvider = { adBlockRef.value },
+            popupBlockProvider = { popupBlockRef.value },
             onProgressChanged = { p ->
                 if (tabs.getOrNull(activeTabIndex)?.id == tab.id) {
                     loadProgress = p
@@ -225,6 +231,7 @@ fun BrowserSnifferScreen(
                 }
             },
             onStreamDetected = onStreamDetected,
+            onDirectDownload = { dlUrl, refUrl -> onSendToDownloader(dlUrl, refUrl) },
             onDomScan = { wv -> scanDomVideos(wv) }
         )
     }
@@ -728,7 +735,7 @@ fun BrowserSnifferScreen(
                                             Icon(Icons.Rounded.ContentCopy, contentDescription = strings.copyUrl, tint = AppTextSecondary, modifier = Modifier.size(16.dp))
                                         }
                                         Button(
-                                            onClick = { onSendToDownloader(stream.url) },
+                                            onClick = { onSendToDownloader(stream.url, stream.refererUrl ?: activeTab.url) },
                                             shape = RoundedCornerShape(8.dp),
                                             colors = ButtonDefaults.buttonColors(containerColor = AppPrimary),
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -798,7 +805,7 @@ fun BrowserSnifferScreen(
                     Icon(Icons.Rounded.ContentCopy, contentDescription = strings.copyUrl, tint = AppTextSecondary, modifier = Modifier.size(16.dp))
                 }
                 Button(
-                    onClick = { onSendToDownloader(activeTab.url) },
+                    onClick = { onSendToDownloader(activeTab.url, activeTab.url) },
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AppPrimary),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
@@ -818,9 +825,11 @@ private fun createConfiguredWebView(
     initialUrl: String,
     desktopModeProvider: () -> Boolean,
     adBlockProvider: () -> Boolean,
+    popupBlockProvider: () -> Boolean,
     onProgressChanged: (Int) -> Unit,
     onPageUpdated: (url: String, title: String?) -> Unit,
-    onStreamDetected: (String) -> Unit,
+    onStreamDetected: (url: String, refererUrl: String?) -> Unit,
+    onDirectDownload: (url: String, refererUrl: String?) -> Unit,
     onDomScan: (WebView) -> Unit
 ): WebView {
     return WebView(context).apply {
@@ -829,7 +838,15 @@ private fun createConfiguredWebView(
         settings.mediaPlaybackRequiresUserGesture = true
         settings.builtInZoomControls = true
         settings.displayZoomControls = false
+        settings.javaScriptCanOpenWindowsAutomatically = false
+        settings.setSupportMultipleWindows(true)
         applyDesktopMode(this, desktopModeProvider())
+
+        setDownloadListener { dlUrl, _, _, _, _ ->
+            if (dlUrl.startsWith("http://") || dlUrl.startsWith("https://")) {
+                post { onDirectDownload(dlUrl, this.url) }
+            }
+        }
 
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -840,9 +857,36 @@ private fun createConfiguredWebView(
                 val u = view?.url
                 if (!u.isNullOrBlank()) onPageUpdated(u, title)
             }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: android.os.Message?
+            ): Boolean {
+                // Block unwanted popup ads completely when popupBlock is enabled
+                if (popupBlockProvider()) return false
+                return false
+            }
         }
 
         webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val target = request?.url?.toString().orEmpty()
+                if (target.isBlank()) return true
+                if (!target.startsWith("http://") && !target.startsWith("https://")) {
+                    // Prevent ERR_UNKNOWN_URL_SCHEME for intent://, market://, etc.
+                    return true
+                }
+                if (adBlockProvider() && isBlockedAdUrl(target)) {
+                    return true
+                }
+                if (popupBlockProvider() && request?.isForMainFrame == true && isLikelyPopupRedirect(target, view?.url)) {
+                    return true
+                }
+                return false
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (!url.isNullOrBlank()) {
                     onPageUpdated(url, view?.title)
@@ -868,7 +912,8 @@ private fun createConfiguredWebView(
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 if (isSniffablePublicMedia(reqUrl)) {
-                    post { onStreamDetected(reqUrl) }
+                    val ref = request?.requestHeaders?.get("Referer")
+                    post { onStreamDetected(reqUrl, ref ?: view?.url) }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
@@ -876,6 +921,19 @@ private fun createConfiguredWebView(
 
         loadUrl(initialUrl)
     }
+}
+
+private fun isLikelyPopupRedirect(targetUrl: String, currentUrl: String?): Boolean {
+    val lower = targetUrl.lowercase()
+    return lower.contains("/popunder") ||
+        lower.contains("/popup") ||
+        lower.contains("clickadu") ||
+        lower.contains("adsterra") ||
+        lower.contains("hilltopads") ||
+        lower.contains("monetag") ||
+        lower.contains("trafficjunky") ||
+        lower.contains("juicyads") ||
+        lower.contains("realsrv.com")
 }
 
 private fun applyDesktopMode(webView: WebView, desktop: Boolean) {

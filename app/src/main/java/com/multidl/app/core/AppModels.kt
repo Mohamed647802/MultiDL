@@ -22,6 +22,13 @@ enum class OutputFormat(val extension: String, val isAudioOnly: Boolean, val lab
 }
 
 @Serializable
+enum class CodecPreference {
+    COMPACT_VP9,
+    SMALLEST_AV1,
+    COMPATIBLE_H264
+}
+
+@Serializable
 enum class AppLanguage(val code: String) {
     AR("ar"),
     EN("en")
@@ -37,6 +44,7 @@ enum class SaveMode {
 enum class DownloadStatus {
     QUEUED,
     ANALYZING,
+    CONNECTING,
     DOWNLOADING,
     MERGING,
     PAUSED,
@@ -50,11 +58,20 @@ data class SiteSettings(
     val defaultQualityHeight: Int = 1080, // 0 = best available
     val defaultFormat: OutputFormat = OutputFormat.MP4,
     val preferNoWatermark: Boolean = true,
-    val preferCompactSize: Boolean = true, // Prefers efficient AV1/VP9 codecs (50-65% smaller real size)
+    val preferCompactSize: Boolean = true,
+    val codecPreference: CodecPreference = CodecPreference.COMPACT_VP9,
     val customFolderUri: String? = null,
     val customFolderLabel: String? = null,
     val saveModeOverride: SaveMode? = null
-)
+) {
+    fun effectiveCodec(): CodecPreference {
+        return if (!preferCompactSize && codecPreference != CodecPreference.COMPATIBLE_H264) {
+            CodecPreference.COMPATIBLE_H264
+        } else {
+            codecPreference
+        }
+    }
+}
 
 @Serializable
 data class BrowserTabState(
@@ -77,6 +94,7 @@ data class BrowserPreferences(
     val activeTabIndex: Int = 0,
     val desktopMode: Boolean = false,
     val adBlockEnabled: Boolean = true,
+    val popupBlockEnabled: Boolean = true,
     val bookmarks: List<BrowserBookmark> = listOf(
         BrowserBookmark("YouTube", "https://m.youtube.com"),
         BrowserBookmark("TikTok", "https://www.tiktok.com"),
@@ -91,13 +109,16 @@ data class GlobalSettings(
     val language: AppLanguage = AppLanguage.AR,
     val defaultSaveMode: SaveMode = SaveMode.ASK_EVERY_TIME,
     val defaultFolderUri: String? = null,
-    val defaultFolderLabel: String = "Download/MultiDL",
+    val defaultFolderLabel: String = "Movies/MultiDL",
     val lastUsedFolderUri: String? = null,
-    val lastUsedFolderLabel: String = "Download/MultiDL",
+    val lastUsedFolderLabel: String = "Movies/MultiDL",
     val maxConcurrentDownloads: Int = 3,
     val useAria2cAccelerator: Boolean = true,
     val autoRetryCount: Int = 2,
     val autoDetectClipboard: Boolean = true,
+    val wifiOnlyDownloads: Boolean = false,
+    val useBrowserCookies: Boolean = true,
+    val enableAudioLanguageSelection: Boolean = false,
     val ytDlpVersion: String = "2026.12.12 (bundled)",
     val perSiteSettings: Map<SiteId, SiteSettings> = emptyMap()
 ) {
@@ -106,10 +127,20 @@ data class GlobalSettings(
             defaultQualityHeight = defaultQuality,
             defaultFormat = defaultFormat,
             preferNoWatermark = (siteId == SiteId.TIKTOK),
-            preferCompactSize = true
+            preferCompactSize = true,
+            codecPreference = CodecPreference.COMPACT_VP9
         )
     }
 }
+
+data class AudioTrackOption(
+    val formatId: String,
+    val languageCode: String,
+    val label: String,
+    val isOriginal: Boolean = false,
+    val directUrl: String? = null,
+    val fileSizeBytes: Long? = null
+)
 
 data class VideoFormatOption(
     val formatId: String,
@@ -125,7 +156,10 @@ data class VideoFormatOption(
     val outputFormat: OutputFormat,
     val formatSelector: String,
     val estimatedTotalBytes: Long?,
-    val isExactSize: Boolean = false
+    val isExactSize: Boolean = false,
+    val directVideoUrl: String? = null,
+    val directAudioUrl: String? = null,
+    val httpHeaders: Map<String, String> = emptyMap()
 )
 
 data class PlaylistEntry(
@@ -158,6 +192,9 @@ data class MediaAnalysisResult(
     val isDirectStream: Boolean = false,
     val videoOptions: List<VideoFormatOption> = emptyList(),
     val audioOptions: List<VideoFormatOption> = emptyList(),
+    val audioTracks: List<AudioTrackOption> = emptyList(),
+    val hasSubtitles: Boolean = false,
+    val refererUrl: String? = null,
     val playlistEntries: List<PlaylistEntry> = emptyList(),
     val warningMessage: String? = null
 )
@@ -173,9 +210,11 @@ data class DownloadTask(
     val formatSelector: String,
     val outputFormat: OutputFormat,
     val targetFolderUri: String? = null,
-    val targetFolderLabel: String = "Download/MultiDL",
+    val targetFolderLabel: String = "Movies/MultiDL",
     val status: DownloadStatus = DownloadStatus.QUEUED,
     val progress: Float = 0f, // 0f..100f
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
     val speedText: String = "",
     val etaSeconds: Long = -1L,
     val outputFileUri: String? = null,
@@ -186,5 +225,14 @@ data class DownloadTask(
     val createdAtMillis: Long = System.currentTimeMillis(),
     val completedAtMillis: Long? = null,
     val preferNoWatermark: Boolean = true,
-    val isDirectStream: Boolean = false
+    val isDirectStream: Boolean = false,
+    val directVideoUrl: String? = null,
+    val directAudioUrl: String? = null,
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val refererUrl: String? = null,
+    val downloadSubtitles: Boolean = false,
+    val trimStartSec: Long? = null,
+    val trimEndSec: Long? = null,
+    val audioTrackFormatId: String? = null,
+    val preferredCodec: CodecPreference = CodecPreference.COMPACT_VP9
 )

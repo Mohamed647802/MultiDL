@@ -13,8 +13,8 @@ android {
         applicationId = "com.multidl.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.0.9"
+        versionCode = 10
+        versionName = "1.0.10"
 
         resourceConfigurations.addAll(listOf("ar", "en"))
     }

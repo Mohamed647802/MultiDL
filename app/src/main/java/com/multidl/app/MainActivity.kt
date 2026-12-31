@@ -19,6 +19,8 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Download
@@ -109,7 +111,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingShareIntent(intent)?.let { url ->
-            viewModel.openUrlAutoDetected(url)
+            viewModel.openUrlAutoDetected(url, fromExternalShare = true)
         }
     }
 
@@ -147,34 +149,22 @@ private fun MultiDLRoot(
     val isUpdatingEngine by viewModel.isUpdatingEngine.collectAsState()
     val engineUpdateStatus by viewModel.engineUpdateStatus.collectAsState()
     val capturedStreams by viewModel.capturedStreams.collectAsState()
+    val externalOpenCounter by viewModel.externalOpenCounter.collectAsState()
 
     val strings = remember(settings.language) { stringsFor(settings.language) }
     val layoutDir = if (settings.language == AppLanguage.AR) LayoutDirection.Rtl else LayoutDirection.Ltr
 
-    // Real step-by-step navigation history stack
-    val backStack = remember {
-        mutableStateListOf<AppTab>().apply {
-            add(AppTab.SITES)
-            if (!initialSharedUrl.isNullOrBlank()) {
-                add(AppTab.WORKSPACE)
-            }
-        }
+    // Hierarchical 1-step Back Navigation (any tab -> SITES home in 1 step -> double-back exit)
+    var currentTab by remember {
+        mutableStateOf(if (!initialSharedUrl.isNullOrBlank()) AppTab.WORKSPACE else AppTab.SITES)
     }
-    val currentTab = backStack.lastOrNull() ?: AppTab.SITES
+    var browserEverOpened by remember { mutableStateOf(false) }
     val browserBackController = remember { BrowserBackController() }
     var lastBackPressedAt by remember { mutableLongStateOf(0L) }
 
     fun navigateTo(target: AppTab) {
-        if (backStack.lastOrNull() == target) return
-        if (target == AppTab.SITES) {
-            backStack.clear()
-            backStack.add(AppTab.SITES)
-        } else {
-            backStack.add(target)
-            if (backStack.size > 20) {
-                backStack.removeAt(1)
-            }
-        }
+        if (target == AppTab.BROWSER) browserEverOpened = true
+        currentTab = target
     }
 
     fun stepBack() {
@@ -183,11 +173,7 @@ private fun MultiDLRoot(
             workspace.showSiteSettingsSheet -> viewModel.setShowSiteSettings(false)
             currentTab == AppTab.BROWSER && browserBackController.handleBack() -> Unit
             currentTab == AppTab.WORKSPACE && viewModel.clearAnalysisResult() -> Unit
-            backStack.size > 1 -> backStack.removeAt(backStack.lastIndex)
-            currentTab != AppTab.SITES -> {
-                backStack.clear()
-                backStack.add(AppTab.SITES)
-            }
+            currentTab != AppTab.SITES -> currentTab = AppTab.SITES
             else -> {
                 val now = System.currentTimeMillis()
                 if (now - lastBackPressedAt < 2000L) {
@@ -197,6 +183,12 @@ private fun MultiDLRoot(
                     viewModel.emitToast(strings.pressBackAgainToExit)
                 }
             }
+        }
+    }
+
+    LaunchedEffect(externalOpenCounter) {
+        if (externalOpenCounter > 0L) {
+            navigateTo(AppTab.WORKSPACE)
         }
     }
 
@@ -248,7 +240,8 @@ private fun MultiDLRoot(
 
     val activeDownloadCount = remember(tasks) {
         tasks.count {
-            it.status == DownloadStatus.DOWNLOADING ||
+            it.status == DownloadStatus.CONNECTING ||
+                it.status == DownloadStatus.DOWNLOADING ||
                 it.status == DownloadStatus.MERGING ||
                 it.status == DownloadStatus.QUEUED
         }
@@ -346,6 +339,11 @@ private fun MultiDLRoot(
                         onOpenBrowserSniffer = { navigateTo(AppTab.BROWSER) },
                         onSelectAudioTab = viewModel::setAudioOnlyTab,
                         onSelectFormat = viewModel::selectFormatOption,
+                        onSelectAudioTrack = viewModel::selectAudioTrack,
+                        onSetDownloadSubtitles = viewModel::setDownloadSubtitles,
+                        onSetTrimEnabled = viewModel::setTrimEnabled,
+                        onSetTrimStart = viewModel::setTrimStart,
+                        onSetTrimEnd = viewModel::setTrimEnd,
                         onTogglePlaylistEntry = viewModel::togglePlaylistEntry,
                         onSelectAllPlaylist = viewModel::setAllPlaylistEntries,
                         onStartDownload = viewModel::requestStartDownloadFromAnalysis,
@@ -355,6 +353,7 @@ private fun MultiDLRoot(
                         onUpdateSiteFormat = viewModel::updateSiteDefaultFormat,
                         onUpdateSiteNoWatermark = viewModel::updateSiteNoWatermark,
                         onUpdateSiteCompactSize = viewModel::updateSiteCompactSize,
+                        onUpdateSiteCodec = viewModel::updateSiteCodecPreference,
                         onPickSiteFolder = { siteId ->
                             folderPickTarget = FolderPickTarget.SITE_CUSTOM
                             siteIdForFolderPick = siteId
@@ -364,23 +363,7 @@ private fun MultiDLRoot(
                         onUpdateSiteSaveMode = viewModel::updateSiteSaveModeOverride
                     )
 
-                    AppTab.BROWSER -> BrowserSnifferScreen(
-                        browserPrefs = browserPrefs,
-                        capturedStreams = capturedStreams,
-                        strings = strings,
-                        backController = browserBackController,
-                        onSaveTabs = viewModel::saveBrowserTabs,
-                        onSetDesktopMode = viewModel::setBrowserDesktopMode,
-                        onSetAdBlock = viewModel::setBrowserAdBlock,
-                        onToggleBookmark = viewModel::toggleBrowserBookmark,
-                        onStreamDetected = viewModel::recordCapturedStream,
-                        onClearCaptured = viewModel::clearCapturedStreams,
-                        onSendToDownloader = { url ->
-                            viewModel.openUrlAutoDetected(url)
-                            navigateTo(AppTab.WORKSPACE)
-                        },
-                        onToast = viewModel::emitToast
-                    )
+                    AppTab.BROWSER -> Unit // Rendered persistently below so WebViews stay alive across tab switches!
 
                     AppTab.DOWNLOADS -> DownloadsScreen(
                         tasks = tasks,
@@ -390,13 +373,16 @@ private fun MultiDLRoot(
                         onRetry = viewModel.queueManager::retryTask,
                         onCancel = viewModel.queueManager::cancelTask,
                         onRemove = viewModel.queueManager::removeTask,
+                        onRename = { id, newName -> viewModel.queueManager.renameTaskFile(id, newName) },
                         onOpen = { task -> viewModel.storageManager.openFile(task.outputFileUri, task.outputFormat) },
                         onShare = { task -> viewModel.storageManager.shareFile(task.outputFileUri, task.outputFormat) },
-                        onClearFinished = viewModel.queueManager::clearFinished
+                        onClearFinished = viewModel.queueManager::clearFinished,
+                        onToast = viewModel::emitToast
                     )
 
                     AppTab.SETTINGS -> SettingsScreen(
                         settings = settings,
+                        browserPrefs = browserPrefs,
                         strings = strings,
                         isUpdatingEngine = isUpdatingEngine,
                         engineUpdateStatus = engineUpdateStatus,
@@ -412,10 +398,18 @@ private fun MultiDLRoot(
                         onSetAria2c = viewModel::setAria2cEnabled,
                         onSetAutoRetry = viewModel::setAutoRetryCount,
                         onSetClipboardDetect = viewModel::setClipboardDetect,
+                        onSetWifiOnly = viewModel::setWifiOnly,
+                        onSetUseBrowserCookies = viewModel::setUseBrowserCookies,
+                        onSetEnableAudioLang = viewModel::setEnableAudioLanguageSelection,
+                        onSetBrowserAdBlock = viewModel::setBrowserAdBlock,
+                        onSetBrowserPopupBlock = viewModel::setBrowserPopupBlock,
+                        onClearBrowserData = viewModel::clearBrowserCacheAndCookies,
+                        onCleanTempFiles = viewModel::cleanTempFiles,
                         onUpdateSiteQuality = viewModel::updateSiteDefaultQuality,
                         onUpdateSiteFormat = viewModel::updateSiteDefaultFormat,
                         onUpdateSiteNoWatermark = viewModel::updateSiteNoWatermark,
                         onUpdateSiteCompactSize = viewModel::updateSiteCompactSize,
+                        onUpdateSiteCodec = viewModel::updateSiteCodecPreference,
                         onPickSiteFolder = { siteId ->
                             folderPickTarget = FolderPickTarget.SITE_CUSTOM
                             siteIdForFolderPick = siteId
@@ -424,6 +418,37 @@ private fun MultiDLRoot(
                         onResetSiteFolder = { siteId -> viewModel.updateSiteFolder(siteId, null) },
                         onUpdateSiteSaveMode = viewModel::updateSiteSaveModeOverride
                     )
+                }
+
+                // Keep BrowserSnifferScreen alive once opened so WebView tabs never reload when switching tabs
+                if (browserEverOpened) {
+                    Box(
+                        modifier = if (currentTab == AppTab.BROWSER) {
+                            Modifier.fillMaxSize()
+                        } else {
+                            Modifier.size(0.dp)
+                        }
+                    ) {
+                        BrowserSnifferScreen(
+                            browserPrefs = browserPrefs,
+                            capturedStreams = capturedStreams,
+                            strings = strings,
+                            backController = browserBackController,
+                            onSaveTabs = viewModel::saveBrowserTabs,
+                            onSetDesktopMode = viewModel::setBrowserDesktopMode,
+                            onSetAdBlock = viewModel::setBrowserAdBlock,
+                            onSetPopupBlock = viewModel::setBrowserPopupBlock,
+                            onClearCacheAndCookies = viewModel::clearBrowserCacheAndCookies,
+                            onToggleBookmark = viewModel::toggleBrowserBookmark,
+                            onStreamDetected = viewModel::recordCapturedStream,
+                            onClearCaptured = viewModel::clearCapturedStreams,
+                            onSendToDownloader = { url, refUrl ->
+                                viewModel.openUrlAutoDetected(url, refererUrl = refUrl)
+                                navigateTo(AppTab.WORKSPACE)
+                            },
+                            onToast = viewModel::emitToast
+                        )
+                    }
                 }
             }
         }
@@ -438,8 +463,8 @@ private fun MultiDLRoot(
                     folderPicker.launch(null)
                 },
                 onResetDefault = viewModel::resetPendingSaveFolderToDefault,
-                onConfirm = { makeAuto ->
-                    viewModel.confirmPendingSave(makeAuto)
+                onConfirm = { makeAuto, customFileName ->
+                    viewModel.confirmPendingSave(makeAuto, customFileName)
                     navigateTo(AppTab.DOWNLOADS)
                 },
                 onDismiss = viewModel::dismissPendingSave

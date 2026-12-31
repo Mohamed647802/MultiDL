@@ -9,13 +9,13 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-val AppBg = Color(0xFF0B0E14)
-val AppSurface = Color(0xFF131926)
-val AppSurfaceElevated = Color(0xFF1B2334)
-val AppBorder = Color(0xFF283247)
+val AppBg = Color(0xFF070A0F)
+val AppSurface = Color(0xFF101622)
+val AppSurfaceElevated = Color(0xFF182133)
+val AppBorder = Color(0xFF2B374F)
 val AppPrimary = Color(0xFF10B981)
 val AppSecondary = Color(0xFF22D3EE)
-val AppTextPrimary = Color(0xFFF1F5F9)
+val AppTextPrimary = Color(0xFFF8FAFC)
 val AppTextSecondary = Color(0xFF94A3B8)
 val AppDanger = Color(0xFFEF4444)
 val AppWarning = Color(0xFFF59E0B)
@@ -38,13 +38,13 @@ private val MultiDLDarkScheme = darkColorScheme(
 )
 
 private val MultiDLTypography = Typography(
-    headlineSmall = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.Bold, color = AppTextPrimary),
-    titleLarge = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.Bold, color = AppTextPrimary),
-    titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = AppTextPrimary),
-    bodyMedium = TextStyle(fontSize = 14.sp, color = AppTextPrimary),
-    bodySmall = TextStyle(fontSize = 12.sp, color = AppTextSecondary),
-    labelLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-    labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium)
+    headlineSmall = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = AppTextPrimary),
+    titleLarge = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = AppTextPrimary),
+    titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Bold, color = AppTextPrimary),
+    bodyMedium = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = AppTextPrimary),
+    bodySmall = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = AppTextSecondary),
+    labelLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold),
+    labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Bold)
 )
 
 @Composable

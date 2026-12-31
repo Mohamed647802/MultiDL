@@ -1,5 +1,6 @@
 package com.multidl.app.sites
 
+import com.multidl.app.core.CodecPreference
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.SiteId
 import com.multidl.app.core.SiteSettings
@@ -48,7 +49,8 @@ interface SiteModule {
         requestedHeight: Int,
         format: OutputFormat,
         preferNoWatermark: Boolean,
-        preferCompactSize: Boolean = true
+        preferCompactSize: Boolean = true,
+        codecPreference: CodecPreference = CodecPreference.COMPACT_VP9
     ): String {
         return when (format) {
             OutputFormat.M4A -> "bestaudio[ext=m4a]/bestaudio/best"

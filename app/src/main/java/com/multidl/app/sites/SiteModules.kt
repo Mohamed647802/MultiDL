@@ -1,5 +1,6 @@
 package com.multidl.app.sites
 
+import com.multidl.app.core.CodecPreference
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.SiteId
 import com.multidl.app.core.SiteSettings
@@ -31,37 +32,29 @@ object YouTubeModule : SiteModule {
         requestedHeight: Int,
         format: OutputFormat,
         preferNoWatermark: Boolean,
-        preferCompactSize: Boolean
+        preferCompactSize: Boolean,
+        codecPreference: CodecPreference
     ): String {
         if (format != OutputFormat.MP4) {
-            return super.buildFormatSelector(requestedHeight, format, preferNoWatermark, preferCompactSize)
+            return super.buildFormatSelector(requestedHeight, format, preferNoWatermark, preferCompactSize, codecPreference)
         }
-        return if (requestedHeight > 0) {
-            if (preferCompactSize) {
-                // Prefer efficient modern codecs (AV1/VP9 over HTTPS) + AAC m4a audio: 50-65% smaller real size with identical resolution & crisp quality
-                "bestvideo[height=$requestedHeight][vcodec^=av01][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[height=$requestedHeight][vcodec^=vp9][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[height=$requestedHeight][vcodec^=vp09][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[height=$requestedHeight][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[height=$requestedHeight]+bestaudio/" +
-                    "bestvideo[height<=$requestedHeight]+bestaudio/best[height<=$requestedHeight]/bestvideo+bestaudio/best"
-            } else {
-                // Legacy H.264 compatibility mode
-                "bestvideo[height=$requestedHeight][vcodec^=avc1][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[height=$requestedHeight][vcodec^=avc1]+bestaudio[acodec^=mp4a]/" +
-                    "bestvideo[height=$requestedHeight][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[height=$requestedHeight]+bestaudio/" +
-                    "bestvideo[height<=$requestedHeight]+bestaudio/best[height<=$requestedHeight]/bestvideo+bestaudio/best"
-            }
-        } else {
-            if (preferCompactSize) {
-                "bestvideo[vcodec^=av01][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[vcodec^=vp9][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/bestvideo+bestaudio/best"
-            } else {
-                "bestvideo[vcodec^=avc1][protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/" +
-                    "bestvideo[protocol^=https]+bestaudio[acodec^=mp4a][protocol^=https]/bestvideo+bestaudio/best"
-            }
+        val mode = if (!preferCompactSize) CodecPreference.COMPATIBLE_H264 else codecPreference
+        val hFilter = if (requestedHeight > 0) "[height=$requestedHeight]" else ""
+        val hLeFilter = if (requestedHeight > 0) "[height<=$requestedHeight]" else ""
+        val audio = "bestaudio[acodec^=mp4a][protocol^=https]"
+        val tail = "bestvideo$hFilter[protocol^=https]+$audio/bestvideo$hFilter+bestaudio/bestvideo$hLeFilter+bestaudio/best$hLeFilter/bestvideo+bestaudio/best"
+        return when (mode) {
+            CodecPreference.COMPACT_VP9 ->
+                "bestvideo$hFilter[vcodec^=vp9][protocol^=https]+$audio/" +
+                    "bestvideo$hFilter[vcodec^=vp09][protocol^=https]+$audio/" +
+                    "bestvideo$hFilter[vcodec^=av01][protocol^=https]+$audio/$tail"
+            CodecPreference.SMALLEST_AV1 ->
+                "bestvideo$hFilter[vcodec^=av01][protocol^=https]+$audio/" +
+                    "bestvideo$hFilter[vcodec^=vp9][protocol^=https]+$audio/" +
+                    "bestvideo$hFilter[vcodec^=vp09][protocol^=https]+$audio/$tail"
+            CodecPreference.COMPATIBLE_H264 ->
+                "bestvideo$hFilter[vcodec^=avc1][protocol^=https]+$audio/" +
+                    "bestvideo$hFilter[vcodec^=avc1]+bestaudio[acodec^=mp4a]/$tail"
         }
     }
 
@@ -102,15 +95,16 @@ object TikTokModule : SiteModule {
         requestedHeight: Int,
         format: OutputFormat,
         preferNoWatermark: Boolean,
-        preferCompactSize: Boolean
+        preferCompactSize: Boolean,
+        codecPreference: CodecPreference
     ): String {
         if (format != OutputFormat.MP4) {
-            return super.buildFormatSelector(requestedHeight, format, preferNoWatermark, preferCompactSize)
+            return super.buildFormatSelector(requestedHeight, format, preferNoWatermark, preferCompactSize, codecPreference)
         }
         return if (preferNoWatermark) {
             "best[format_note!*='watermark'][vcodec!=none][acodec!=none]/bestvideo[format_note!*='watermark']+bestaudio/best[vcodec!=none][acodec!=none]/bestvideo+bestaudio/best"
         } else {
-            super.buildFormatSelector(requestedHeight, format, preferNoWatermark, preferCompactSize)
+            super.buildFormatSelector(requestedHeight, format, preferNoWatermark, preferCompactSize, codecPreference)
         }
     }
 

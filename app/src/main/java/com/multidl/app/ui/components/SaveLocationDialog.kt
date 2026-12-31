@@ -22,6 +22,8 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,6 +43,7 @@ import com.multidl.app.ui.theme.AppSurface
 import com.multidl.app.ui.theme.AppSurfaceElevated
 import com.multidl.app.ui.theme.AppTextPrimary
 import com.multidl.app.ui.theme.AppTextSecondary
+import com.multidl.app.ui.theme.AppWarning
 
 @Composable
 fun SaveLocationDialog(
@@ -48,10 +51,11 @@ fun SaveLocationDialog(
     strings: UiStrings,
     onPickFolder: () -> Unit,
     onResetDefault: () -> Unit,
-    onConfirm: (makeAutomatic: Boolean) -> Unit,
+    onConfirm: (makeAutomatic: Boolean, customFileName: String?) -> Unit,
     onDismiss: () -> Unit
 ) {
     var makeAutomatic by remember { mutableStateOf(false) }
+    var fileName by remember(request.editableTitle) { mutableStateOf(request.editableTitle) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -72,12 +76,39 @@ fun SaveLocationDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = strings.saveLocationAskDesc,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppTextSecondary
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (request.isDuplicateWarning) {
+                    Surface(
+                        color = AppWarning.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, AppWarning.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = strings.duplicateWarning,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppWarning,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                if (request.tasksToEnqueue.size == 1) {
+                    OutlinedTextField(
+                        value = fileName,
+                        onValueChange = { fileName = it },
+                        label = { Text(strings.fileNameLabel) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AppPrimary,
+                            unfocusedBorderColor = AppBorder,
+                            focusedTextColor = AppTextPrimary,
+                            unfocusedTextColor = AppTextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
                 Surface(
                     color = AppSurfaceElevated,
@@ -85,7 +116,7 @@ fun SaveLocationDialog(
                     border = BorderStroke(1.dp, AppBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
+                    Column(modifier = Modifier.padding(12.dp)) {
                         Text(
                             text = if (strings.isArabic) "المجلد المختار (${request.tasksToEnqueue.size} ملف)" else "Target folder (${request.tasksToEnqueue.size} item)",
                             style = MaterialTheme.typography.labelSmall,
@@ -143,7 +174,10 @@ fun SaveLocationDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(makeAutomatic) },
+                onClick = {
+                    val custom = if (request.tasksToEnqueue.size == 1) fileName.trim().takeIf { it.isNotBlank() } else null
+                    onConfirm(makeAutomatic, custom)
+                },
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = AppPrimary)
             ) {

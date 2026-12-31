@@ -10,12 +10,15 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.multidl.app.MainActivity
 import com.multidl.app.MultiDLApp
 import com.multidl.app.R
+import com.multidl.app.core.AppLanguage
 import com.multidl.app.core.DownloadStatus
 import com.multidl.app.core.DownloadTask
+import com.multidl.app.ui.components.formatBytes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,31 +29,78 @@ import kotlinx.coroutines.launch
 class DownloadForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var wakeLock: PowerManager.WakeLock? = null
 
     companion object {
         const val CHANNEL_ID = "multidl_downloads"
+        const val COMPLETE_CHANNEL_ID = "multidl_completed"
         const val NOTIFICATION_ID = 4201
         const val ACTION_PAUSE_ALL = "com.multidl.app.ACTION_PAUSE_ALL"
         const val ACTION_CANCEL_TASK = "com.multidl.app.ACTION_CANCEL_TASK"
         const val EXTRA_TASK_ID = "extra_task_id"
+
+        fun showCompletedNotification(context: Context, task: DownloadTask, isArabic: Boolean) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val ch = NotificationChannel(
+                        COMPLETE_CHANNEL_ID,
+                        if (isArabic) "اكتمال التحميلات" else "Completed Downloads",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                    )
+                    nm.createNotificationChannel(ch)
+                }
+
+                val storage = (context.applicationContext as MultiDLApp).container.storageManager
+                val openIntent = storage.buildOpenIntent(task.outputFileUri, task.outputFormat)
+                    ?: Intent(context, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP }
+                val pending = PendingIntent.getActivity(
+                    context,
+                    task.id.hashCode(),
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+
+                val sizeText = if (task.outputFileSizeBytes > 0L) " • ${formatBytes(task.outputFileSizeBytes)}" else ""
+                val contentText = if (isArabic) {
+                    "تم الحفظ في ${task.targetFolderLabel}$sizeText — اضغط للفتح"
+                } else {
+                    "Saved to ${task.targetFolderLabel}$sizeText — Tap to open"
+                }
+
+                val notif = NotificationCompat.Builder(context, COMPLETE_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(if (isArabic) "اكتمل التحميل: ${task.title.take(40)}" else "Downloaded: ${task.title.take(40)}")
+                    .setContentText(contentText)
+                    .setContentIntent(pending)
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .build()
+
+                nm.notify(5000 + (task.id.hashCode() and 0x7FFF), notif)
+            }
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val queue = (application as MultiDLApp).container.queueManager
+        val container = (application as MultiDLApp).container
+        val queue = container.queueManager
         ensureForeground(activeTasksFrom(queue.tasks.value))
 
         scope.launch {
             queue.tasks.collectLatest { tasks ->
                 val active = activeTasksFrom(tasks)
                 if (active.isEmpty()) {
+                    releaseWakeLock()
                     kotlinx.coroutines.delay(400)
                     if (activeTasksFrom(queue.tasks.value).isEmpty()) {
                         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                         stopSelf()
                     }
                 } else {
+                    acquireWakeLock()
                     runCatching {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                         nm.notify(NOTIFICATION_ID, buildNotification(active))
@@ -72,9 +122,30 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun acquireWakeLock() {
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MultiDL::DownloadWakeLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(60 * 60 * 1000L) // up to 1 hour safety cap
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+    }
+
     private fun activeTasksFrom(tasks: List<DownloadTask>): List<DownloadTask> {
         return tasks.filter {
-            it.status == DownloadStatus.DOWNLOADING ||
+            it.status == DownloadStatus.CONNECTING ||
+                it.status == DownloadStatus.DOWNLOADING ||
                 it.status == DownloadStatus.MERGING ||
                 it.status == DownloadStatus.QUEUED
         }
@@ -100,11 +171,14 @@ class DownloadForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        releaseWakeLock()
         scope.cancel()
         super.onDestroy()
     }
 
     private fun buildNotification(activeTasks: List<DownloadTask>): Notification {
+        val isArabic = (application as MultiDLApp).container.queueManager.isArabicLanguage()
+
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -126,7 +200,9 @@ class DownloadForegroundService : Service() {
         )
 
         val primary = activeTasks.firstOrNull {
-            it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.MERGING
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.MERGING ||
+                it.status == DownloadStatus.CONNECTING
         } ?: activeTasks.firstOrNull()
 
         val title = when {
@@ -137,13 +213,20 @@ class DownloadForegroundService : Service() {
 
         val statusText = when {
             primary == null -> "..."
-            primary.status == DownloadStatus.MERGING -> "Merging video + audio..."
-            primary.status == DownloadStatus.QUEUED -> "Queued (${activeTasks.size})"
+            primary.status == DownloadStatus.CONNECTING ->
+                if (isArabic) "جاري الاتصال وتجهيز الملف..." else "Connecting..."
+            primary.status == DownloadStatus.MERGING ->
+                if (isArabic) "جاري دمج الفيديو والصوت..." else "Merging video + audio..."
+            primary.status == DownloadStatus.QUEUED ->
+                if (isArabic) "في الانتظار (${activeTasks.size})" else "Queued (${activeTasks.size})"
             else -> {
                 val pct = "${primary.progress.toInt()}%"
+                val sizePart = if (primary.totalBytes > 0L) {
+                    " • ${formatBytes(primary.downloadedBytes)} / ${formatBytes(primary.totalBytes)}"
+                } else ""
                 val speed = if (primary.speedText.isNotBlank()) " • ${primary.speedText}" else ""
-                val eta = if (primary.etaSeconds > 0) " • ${formatEta(primary.etaSeconds)}" else ""
-                "$pct$speed$eta"
+                val eta = if (primary.etaSeconds > 0) " • ${formatEta(primary.etaSeconds, isArabic)}" else ""
+                "$pct$sizePart$speed$eta"
             }
         }
 
@@ -165,7 +248,7 @@ class DownloadForegroundService : Service() {
         if (activeTasks.isNotEmpty()) {
             builder.addAction(
                 android.R.drawable.ic_media_pause,
-                "Pause",
+                if (isArabic) "إيقاف الكل" else "Pause",
                 pausePending
             )
             if (primary != null) {
@@ -181,7 +264,7 @@ class DownloadForegroundService : Service() {
                 )
                 builder.addAction(
                     android.R.drawable.ic_menu_close_clear_cancel,
-                    "Cancel",
+                    if (isArabic) "إلغاء" else "Cancel",
                     cancelPending
                 )
             }
@@ -206,9 +289,13 @@ class DownloadForegroundService : Service() {
         }
     }
 
-    private fun formatEta(seconds: Long): String {
+    private fun formatEta(seconds: Long, isArabic: Boolean): String {
         val m = seconds / 60
         val s = seconds % 60
-        return if (m > 0) "${m}m ${s}s" else "${s}s"
+        return if (isArabic) {
+            if (m > 0) "${m}د ${s}ث" else "${s}ث"
+        } else {
+            if (m > 0) "${m}m ${s}s" else "${s}s"
+        }
     }
 }

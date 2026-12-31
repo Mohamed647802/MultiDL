@@ -64,7 +64,8 @@ class AppPreferencesRepository(private val context: Context) {
         updateSettings { global ->
             val existing = global.perSiteSettings[siteId] ?: SiteSettings(
                 preferNoWatermark = (siteId == SiteId.TIKTOK),
-                preferCompactSize = true
+                preferCompactSize = true,
+                codecPreference = com.multidl.app.core.CodecPreference.COMPACT_VP9
             )
             val updatedMap = global.perSiteSettings.toMutableMap().apply {
                 put(siteId, transform(existing))

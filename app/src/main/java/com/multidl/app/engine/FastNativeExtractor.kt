@@ -1,6 +1,8 @@
 package com.multidl.app.engine
 
 import android.util.Log
+import com.multidl.app.core.AudioTrackOption
+import com.multidl.app.core.CodecPreference
 import com.multidl.app.core.MediaAnalysisResult
 import com.multidl.app.core.OutputFormat
 import com.multidl.app.core.SearchResultItem
@@ -13,6 +15,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
@@ -23,11 +26,6 @@ import kotlinx.serialization.json.longOrNull
 import java.net.HttpURLConnection
 import java.net.URL
 
-/**
- * Pure-Kotlin high-speed native extractors that run in ~150-500ms
- * with ZERO CPython / yt-dlp process startup overhead.
- * Falls back transparently to YtDlpEngine whenever a URL needs full yt-dlp handling.
- */
 object FastNativeExtractor {
 
     private const val TAG = "MultiDL.FastExtract"
@@ -50,10 +48,6 @@ object FastNativeExtractor {
         return null
     }
 
-    /**
-     * Instant YouTube video & Shorts metadata + real exact-filesize quality extraction
-     * via YouTube InnerTube player API (ANDROID_VR -> IOS). Runs in ~150-450ms!
-     */
     fun analyzeYouTubeFast(
         rawUrl: String,
         siteModule: SiteModule,
@@ -101,7 +95,7 @@ object FastNativeExtractor {
                     client.userAgent
                 ) ?: return@runCatching null
 
-                parseInnerTubePlayer(responseText, rawUrl, videoId, siteModule, siteSettings)
+                parseInnerTubePlayer(responseText, rawUrl, videoId, siteModule, siteSettings, client.userAgent)
             }.onFailure {
                 Log.w(TAG, "Fast YouTube (${client.name}) failed: ${it.message}")
             }.getOrNull()
@@ -118,7 +112,8 @@ object FastNativeExtractor {
         rawUrl: String,
         videoId: String,
         siteModule: SiteModule,
-        siteSettings: SiteSettings
+        siteSettings: SiteSettings,
+        clientUa: String
     ): MediaAnalysisResult? {
         val root = json.parseToJsonElement(responseText).jsonObject
         val status = root["playabilityStatus"]?.jsonObject?.get("status")?.jsonPrimitive?.contentOrNull
@@ -132,30 +127,73 @@ object FastNativeExtractor {
             ?.lastOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 
+        val hasCaptions = root["captions"]?.jsonObject
+            ?.get("playerCaptionsTracklistRenderer")?.jsonObject
+            ?.get("captionTracks")?.jsonArray?.isNotEmpty() == true
+
         val streamingData = root["streamingData"]?.jsonObject ?: return null
         val combined = mutableListOf<JsonObject>()
         streamingData["formats"]?.jsonArray?.mapNotNull { it as? JsonObject }?.let { combined.addAll(it) }
         streamingData["adaptiveFormats"]?.jsonArray?.mapNotNull { it as? JsonObject }?.let { combined.addAll(it) }
         if (combined.isEmpty()) return null
 
-        // Pick best AAC (mp4a) audio stream (e.g. itag 140)
+        val codecPref = siteSettings.effectiveCodec()
+        val headers = mapOf("User-Agent" to clientUa)
+
+        // Collect all audio streams & detect multi-language tracks, ALWAYS preferring original audio by default
         val audioStreams = combined.filter { obj ->
             val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
             mime.startsWith("audio/") && obj["url"]?.jsonPrimitive?.contentOrNull != null
         }
+
+        val audioTracksByLang = linkedMapOf<String, AudioTrackOption>()
+        for (obj in audioStreams) {
+            val audioTrack = obj["audioTrack"]?.jsonObject
+            val displayName = audioTrack?.get("displayName")?.jsonPrimitive?.contentOrNull
+            val trackId = audioTrack?.get("id")?.jsonPrimitive?.contentOrNull
+            val isDefault = audioTrack?.get("audioIsDefault")?.jsonPrimitive?.booleanOrNull == true
+            val isOriginal = isDefault || displayName?.contains("original", ignoreCase = true) == true
+            val langKey = trackId?.substringBefore('.')?.lowercase() ?: if (isOriginal) "orig" else continue
+            val itag = obj["itag"]?.jsonPrimitive?.intOrNull?.toString() ?: continue
+            val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+            val directUrl = obj["url"]?.jsonPrimitive?.contentOrNull ?: continue
+            val bytes = extractContentLength(obj, duration)
+
+            val existing = audioTracksByLang[langKey]
+            val isBetter = existing == null || mime.contains("mp4a")
+            if (isBetter) {
+                audioTracksByLang[langKey] = AudioTrackOption(
+                    formatId = itag,
+                    languageCode = langKey,
+                    label = displayName ?: langKey.uppercase(),
+                    isOriginal = isOriginal,
+                    directUrl = directUrl,
+                    fileSizeBytes = bytes
+                )
+            }
+        }
+        val audioTracks = audioTracksByLang.values.sortedByDescending { it.isOriginal }
+
+        // Default best audio MUST be the ORIGINAL video language (never auto-dubbed)
         val bestAudio = audioStreams.maxByOrNull { obj ->
             val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
             val bitrate = (obj["bitrate"]?.jsonPrimitive?.longOrNull ?: 0L).coerceAtMost(192_000L)
+            val audioTrack = obj["audioTrack"]?.jsonObject
+            val displayName = audioTrack?.get("displayName")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val isDefault = audioTrack?.get("audioIsDefault")?.jsonPrimitive?.booleanOrNull
             var score = bitrate.toDouble()
+            if (audioTrack == null || isDefault == true || displayName.contains("original", ignoreCase = true)) {
+                score += 10_000_000.0
+            }
             if (mime.contains("mp4a") || mime.contains("audio/mp4")) score += 1_000_000.0
             if ((obj["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L) > 0L) score += 200_000.0
             score
         }
         val bestAudioItag = bestAudio?.get("itag")?.jsonPrimitive?.intOrNull?.toString()
+        val bestAudioUrl = bestAudio?.get("url")?.jsonPrimitive?.contentOrNull
         val bestAudioBytes = extractContentLength(bestAudio, duration)
         val bestAudioExact = (bestAudio?.get("contentLength")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L) > 0L
 
-        // Group video streams by resolution height and pick compact (AV1/VP9) or compatible (H.264)
         val bestByHeight = linkedMapOf<Int, JsonObject>()
         for (obj in combined) {
             val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
@@ -166,8 +204,8 @@ object FastNativeExtractor {
 
             val existing = bestByHeight[height]
             if (existing == null ||
-                scoreInnerTubeVideo(obj, duration, siteSettings.preferCompactSize) >
-                scoreInnerTubeVideo(existing, duration, siteSettings.preferCompactSize)
+                scoreInnerTubeVideo(obj, duration, codecPref) >
+                scoreInnerTubeVideo(existing, duration, codecPref)
             ) {
                 bestByHeight[height] = obj
             }
@@ -179,9 +217,10 @@ object FastNativeExtractor {
             .sortedByDescending { it.key }
             .map { (height, obj) ->
                 val itag = obj["itag"]?.jsonPrimitive?.intOrNull?.toString() ?: "${height}p"
+                val directVideoUrl = obj["url"]?.jsonPrimitive?.contentOrNull
                 val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val codecRaw = Regex("codecs=\"([^\"]+)\"").find(mime)?.groupValues?.getOrNull(1).orEmpty()
-                val hasAudio = codecRaw.contains(",") // muxed progressive format e.g. avc1, mp4a
+                val hasAudio = codecRaw.contains(",")
                 val vcodec = codecRaw.substringBefore(',').substringBefore('.').trim().lowercase().ifBlank { "mp4" }
                 val fps = obj["fps"]?.jsonPrimitive?.intOrNull
                 val exactVideoBytes = obj["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.takeIf { it > 0L }
@@ -206,7 +245,8 @@ object FastNativeExtractor {
                     requestedHeight = height,
                     format = OutputFormat.MP4,
                     preferNoWatermark = siteSettings.preferNoWatermark,
-                    preferCompactSize = siteSettings.preferCompactSize
+                    preferCompactSize = siteSettings.preferCompactSize,
+                    codecPreference = codecPref
                 )
                 val exactSelector = when {
                     hasAudio -> "$itag/$fallbackSelector"
@@ -228,7 +268,10 @@ object FastNativeExtractor {
                     outputFormat = OutputFormat.MP4,
                     formatSelector = exactSelector,
                     estimatedTotalBytes = totalBytes,
-                    isExactSize = isExact
+                    isExactSize = isExact,
+                    directVideoUrl = directVideoUrl,
+                    directAudioUrl = if (hasAudio) null else bestAudioUrl,
+                    httpHeaders = headers
                 )
             }
 
@@ -251,7 +294,10 @@ object FastNativeExtractor {
                     "bestaudio[ext=m4a][protocol^=https]/bestaudio/best"
                 },
                 estimatedTotalBytes = bestAudioBytes,
-                isExactSize = bestAudioExact
+                isExactSize = bestAudioExact,
+                directVideoUrl = null,
+                directAudioUrl = bestAudioUrl,
+                httpHeaders = headers
             ),
             VideoFormatOption(
                 formatId = "audio_mp3",
@@ -267,7 +313,10 @@ object FastNativeExtractor {
                 outputFormat = OutputFormat.MP3,
                 formatSelector = "bestaudio[protocol^=https]/bestaudio/best",
                 estimatedTotalBytes = bestAudioBytes?.let { (it * 1.15).toLong() },
-                isExactSize = false
+                isExactSize = false,
+                directVideoUrl = null,
+                directAudioUrl = bestAudioUrl,
+                httpHeaders = headers
             )
         )
 
@@ -281,37 +330,52 @@ object FastNativeExtractor {
             isPlaylist = false,
             isDirectStream = false,
             videoOptions = videoOptions,
-            audioOptions = audioOptions
+            audioOptions = audioOptions,
+            audioTracks = if (audioTracks.size > 1) audioTracks else emptyList(),
+            hasSubtitles = hasCaptions
         )
     }
 
     private fun scoreInnerTubeVideo(
         obj: JsonObject,
         durationSeconds: Long?,
-        preferCompactSize: Boolean
+        codecPref: CodecPreference
     ): Double {
         val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
         val exactLen = obj["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
         val estBytes = extractContentLength(obj, durationSeconds)
         var score = if (exactLen > 0L) 5_000.0 else 0.0
 
-        if (preferCompactSize) {
-            when {
-                mime.contains("av01") -> score += 2_400.0
-                mime.contains("vp9") || mime.contains("vp09") -> score += 2_100.0
-                mime.contains("avc1") -> score += 800.0
+        when (codecPref) {
+            CodecPreference.COMPACT_VP9 -> {
+                when {
+                    mime.contains("vp9") || mime.contains("vp09") -> score += 2_600.0
+                    mime.contains("av01") -> score += 2_100.0
+                    mime.contains("avc1") -> score += 1_100.0
+                }
+                if (estBytes != null && estBytes > 0L) {
+                    score -= (estBytes / (1024.0 * 1024.0)).coerceAtMost(1500.0)
+                }
             }
-            if (mime.startsWith("video/mp4")) score += 250.0
-            if (estBytes != null && estBytes > 0L) {
-                score -= (estBytes / (1024.0 * 1024.0)).coerceAtMost(1500.0)
+            CodecPreference.SMALLEST_AV1 -> {
+                when {
+                    mime.contains("av01") -> score += 2_600.0
+                    mime.contains("vp9") || mime.contains("vp09") -> score += 2_100.0
+                    mime.contains("avc1") -> score += 800.0
+                }
+                if (mime.startsWith("video/mp4")) score += 250.0
+                if (estBytes != null && estBytes > 0L) {
+                    score -= (estBytes / (1024.0 * 1024.0)).coerceAtMost(1500.0)
+                }
             }
-        } else {
-            when {
-                mime.contains("avc1") -> score += 2_600.0
-                mime.contains("vp9") || mime.contains("vp09") -> score += 1_200.0
-                mime.contains("av01") -> score += 1_000.0
+            CodecPreference.COMPATIBLE_H264 -> {
+                when {
+                    mime.contains("avc1") -> score += 2_800.0
+                    mime.contains("vp9") || mime.contains("vp09") -> score += 1_200.0
+                    mime.contains("av01") -> score += 900.0
+                }
+                if (mime.startsWith("video/mp4")) score += 500.0
             }
-            if (mime.startsWith("video/mp4")) score += 500.0
         }
         return score
     }
@@ -326,9 +390,6 @@ object FastNativeExtractor {
         return (bitrate / 8L) * dur
     }
 
-    /**
-     * Instant YouTube keyword search via InnerTube /youtubei/v1/search (~300-600ms, ZERO Python!).
-     */
     fun searchYouTubeFast(query: String): List<SearchResultItem>? {
         return runCatching {
             val escaped = query.trim().replace("\\", "\\\\").replace("\"", "\\\"")
@@ -398,9 +459,6 @@ object FastNativeExtractor {
         }.getOrNull()
     }
 
-    /**
-     * Instant Dailymotion metadata extraction (~200-400ms, ZERO Python!).
-     */
     fun analyzeDailymotionFast(rawUrl: String, siteModule: SiteModule): MediaAnalysisResult? {
         val dmId = Regex("(?:dailymotion\\.com/video/|dai\\.ly/)([a-zA-Z0-9]+)", RegexOption.IGNORE_CASE)
             .find(rawUrl)?.groupValues?.getOrNull(1) ?: return null
@@ -460,9 +518,6 @@ object FastNativeExtractor {
         }.getOrNull()
     }
 
-    /**
-     * Instant Reddit post JSON extraction (~250-500ms, ZERO Python!).
-     */
     fun analyzeRedditFast(rawUrl: String, siteModule: SiteModule): MediaAnalysisResult? {
         if (!rawUrl.contains("reddit.com/r/", ignoreCase = true) || !rawUrl.contains("/comments/", ignoreCase = true)) {
             return null
@@ -523,16 +578,20 @@ object FastNativeExtractor {
         }.getOrNull()
     }
 
-    /**
-     * Instant HTTP HEAD check for direct .mp4/.webm/.mov/.mp3/.m4a URLs (<250ms, exact Content-Length!).
-     */
-    fun analyzeDirectMediaFast(rawUrl: String, siteModule: SiteModule): MediaAnalysisResult? {
+    fun analyzeDirectMediaFast(
+        rawUrl: String,
+        siteModule: SiteModule,
+        refererUrl: String? = null
+    ): MediaAnalysisResult? {
         if (!SiteRegistry.isDirectMediaUrl(rawUrl)) return null
         val path = rawUrl.substringBefore('?').substringBefore('#')
         val ext = path.substringAfterLast('.', "mp4").lowercase()
-        if (ext == "m3u8" || ext == "mpd") return null // handled by HLS/yt-dlp
+        if (ext == "m3u8" || ext == "mpd") return null
 
-        val contentLength = headContentLength(rawUrl)
+        val headers = buildMap {
+            if (!refererUrl.isNullOrBlank()) put("Referer", refererUrl)
+        }
+        val contentLength = headContentLength(rawUrl, refererUrl)
         val fileName = path.substringAfterLast('/').ifBlank { "direct_video.$ext" }
         val isAudio = ext in setOf("mp3", "m4a", "aac", "ogg", "opus")
         val opt = VideoFormatOption(
@@ -549,7 +608,10 @@ object FastNativeExtractor {
             outputFormat = if (isAudio) OutputFormat.M4A else OutputFormat.MP4,
             formatSelector = "best",
             estimatedTotalBytes = contentLength,
-            isExactSize = contentLength != null && contentLength > 0L
+            isExactSize = contentLength != null && contentLength > 0L,
+            directVideoUrl = if (isAudio) null else rawUrl,
+            directAudioUrl = if (isAudio) rawUrl else null,
+            httpHeaders = headers
         )
         return MediaAnalysisResult(
             url = rawUrl,
@@ -559,6 +621,7 @@ object FastNativeExtractor {
             durationSeconds = null,
             thumbnailUrl = null,
             isDirectStream = true,
+            refererUrl = refererUrl,
             videoOptions = if (isAudio) emptyList() else listOf(opt),
             audioOptions = defaultAudioList()
         )
@@ -648,7 +711,7 @@ object FastNativeExtractor {
         }
     }
 
-    private fun headContentLength(rawUrl: String): Long? {
+    private fun headContentLength(rawUrl: String, refererUrl: String? = null): Long? {
         return runCatching {
             val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "HEAD"
@@ -656,6 +719,7 @@ object FastNativeExtractor {
                 connectTimeout = 5_000
                 readTimeout = 5_000
                 setRequestProperty("User-Agent", "Mozilla/5.0")
+                if (!refererUrl.isNullOrBlank()) setRequestProperty("Referer", refererUrl)
             }
             try {
                 conn.contentLengthLong.takeIf { it > 0L }
