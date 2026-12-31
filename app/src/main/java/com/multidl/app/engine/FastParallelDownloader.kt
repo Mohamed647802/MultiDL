@@ -86,7 +86,7 @@ class FastParallelDownloader(private val context: Context) {
             val lastEmitMs = AtomicLong(0L)
             val lastSpeedBytes = AtomicLong(0L)
             val lastSpeedTimeMs = AtomicLong(startTimeMs)
-            @Volatile var cachedSpeedBps = 0.0
+            val cachedSpeedBps = AtomicLong(0L)
 
             fun emitProgress(force: Boolean = false) {
                 val now = System.currentTimeMillis()
@@ -96,10 +96,12 @@ class FastParallelDownloader(private val context: Context) {
 
                 val done = downloadedCounter.get()
                 val dt = (now - lastSpeedTimeMs.get()).coerceAtLeast(1L)
+                var speedBps = cachedSpeedBps.get().toDouble()
                 if (dt >= 500L) {
                     val dBytes = (done - lastSpeedBytes.get()).coerceAtLeast(0L)
                     val inst = dBytes * 1000.0 / dt
-                    cachedSpeedBps = if (cachedSpeedBps <= 0.0) inst else (cachedSpeedBps * 0.6 + inst * 0.4)
+                    speedBps = if (speedBps <= 0.0) inst else (speedBps * 0.6 + inst * 0.4)
+                    cachedSpeedBps.set(speedBps.toLong())
                     lastSpeedBytes.set(done)
                     lastSpeedTimeMs.set(now)
                 }
@@ -109,8 +111,8 @@ class FastParallelDownloader(private val context: Context) {
                 } else {
                     0f
                 }
-                val eta = if (totalExpected > 0L && cachedSpeedBps > 1024.0) {
-                    ((totalExpected - done).coerceAtLeast(0L) / cachedSpeedBps).toLong()
+                val eta = if (totalExpected > 0L && speedBps > 1024.0) {
+                    ((totalExpected - done).coerceAtLeast(0L) / speedBps).toLong()
                 } else {
                     -1L
                 }
@@ -118,7 +120,7 @@ class FastParallelDownloader(private val context: Context) {
                     DownloadProgressUpdate(
                         progress = pct,
                         etaSeconds = eta,
-                        speedText = formatSpeed(cachedSpeedBps),
+                        speedText = formatSpeed(speedBps),
                         isMerging = false,
                         isConnecting = false,
                         downloadedBytes = done,
