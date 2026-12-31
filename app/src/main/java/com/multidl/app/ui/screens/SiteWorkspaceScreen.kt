@@ -92,6 +92,7 @@ import com.multidl.app.ui.theme.AppSurfaceElevated
 import com.multidl.app.ui.theme.AppTextPrimary
 import com.multidl.app.ui.theme.AppTextSecondary
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SiteWorkspaceScreen(
     state: WorkspaceState,
