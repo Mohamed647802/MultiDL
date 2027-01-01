@@ -207,9 +207,9 @@ private fun MultiDLRoot(
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(viewModel.buildBackupJsonString().toByteArray(Charsets.UTF_8))
                 }
-                viewModel.emitToast(if (strings.isArabic) "تم حفظ النسخة الاحتياطية بنجاح ✅" else "Backup saved successfully ✅")
+                viewModel.emitToast(if (viewModel.settings.value.language == com.multidl.app.core.AppLanguage.AR) "تم حفظ النسخة الاحتياطية بنجاح ✅" else "Backup saved successfully ✅")
             }.onFailure {
-                viewModel.emitToast(if (strings.isArabic) "تعذر حفظ الملف" else "Failed to save backup")
+                viewModel.emitToast(if (viewModel.settings.value.language == com.multidl.app.core.AppLanguage.AR) "تعذر حفظ الملف" else "Failed to save backup")
             }
         }
     }
@@ -222,7 +222,7 @@ private fun MultiDLRoot(
                 val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 viewModel.importBackupJsonString(text)
             }.onFailure {
-                viewModel.emitToast(if (strings.isArabic) "تعذر قراءة الملف" else "Failed to read backup")
+                viewModel.emitToast(if (viewModel.settings.value.language == com.multidl.app.core.AppLanguage.AR) "تعذر قراءة الملف" else "Failed to read backup")
             }
         }
     }
