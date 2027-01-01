@@ -1,5 +1,21 @@
 package com.multidl.app.ui
 
+import kotlinx.serialization.json.Json
+
+import kotlinx.serialization.encodeToString
+
+import kotlinx.coroutines.Job
+
+import kotlinx.coroutines.Dispatchers
+
+import com.multidl.app.core.SettingsLayoutMode
+
+import com.multidl.app.core.MultiDlBackupBundle
+
+import com.multidl.app.core.BrowserSearchEngine
+
+import com.multidl.app.core.BrowserHistoryEntry
+
 import com.multidl.app.core.PlayerSettings
 
 import android.app.Application
@@ -110,6 +126,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val playingTaskId: StateFlow<String?> = _playingTaskId.asStateFlow()
 
     private val confirmLock = Any()
+    private var analyzeJob: Job? = null
+    private val backupJson = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (settings.value.prewarmEngineOnLaunch) {
+                container.engine.ensureInitialized()
+            }
+        }
+    }
+
+    fun cancelAnalysis() {
+        analyzeJob?.cancel()
+        analyzeJob = null
+        _workspace.update { it.copy(isAnalyzing = false, isSearching = false) }
+        emitToast(if (settings.value.language == AppLanguage.AR) "تم إلغاء التحليل" else "Analysis canceled")
+    }
     private var lastClipboardSeen: String? = null
 
     fun openInBuiltInPlayer(taskId: String) {
@@ -305,7 +338,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 searchResults = emptyList()
             )
         }
-        viewModelScope.launch {
+        analyzeJob?.cancel()
+        analyzeJob = viewModelScope.launch {
             val res = container.engine.searchVideos(query)
             res.onSuccess { items ->
                 _workspace.update {
@@ -351,13 +385,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        viewModelScope.launch {
+        analyzeJob?.cancel()
+        analyzeJob = viewModelScope.launch {
             val result = container.engine.analyzeUrl(
                 rawUrl = rawUrl,
                 siteModule = module,
                 siteSettings = siteCfg,
                 useBrowserCookies = settings.value.useBrowserCookies,
-                refererUrl = state.refererUrl
+                refererUrl = state.refererUrl,
+                fastNativeExtractorsEnabled = settings.value.fastNativeExtractorsEnabled
             )
             result.onSuccess { analysis ->
                 val useAudioTab = siteCfg.defaultFormat.isAudioOnly && analysis.audioOptions.isNotEmpty()
@@ -778,6 +814,150 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setBrowserAdBlock(enabled: Boolean) {
         viewModelScope.launch {
             container.preferences.updateBrowserPrefs { it.copy(adBlockEnabled = enabled) }
+        }
+    }
+
+    fun setSettingsLayoutMode(mode: SettingsLayoutMode) {
+        viewModelScope.launch { container.preferences.updateSettings { it.copy(settingsLayoutMode = mode) } }
+    }
+
+    fun setPrewarmEngineOnLaunch(enabled: Boolean) {
+        viewModelScope.launch { container.preferences.updateSettings { it.copy(prewarmEngineOnLaunch = enabled) } }
+    }
+
+    fun setFastNativeExtractorsEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.preferences.updateSettings { it.copy(fastNativeExtractorsEnabled = enabled) } }
+    }
+
+    fun setBrowserAutoHideBars(enabled: Boolean) {
+        viewModelScope.launch { container.preferences.updateBrowserPrefs { it.copy(autoHideBarsOnScroll = enabled) } }
+    }
+
+    fun setBrowserSaveHistory(enabled: Boolean) {
+        viewModelScope.launch { container.preferences.updateBrowserPrefs { it.copy(saveHistoryEnabled = enabled) } }
+    }
+
+    fun recordBrowserHistory(url: String, title: String) {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http")) return
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { prefs ->
+                if (!prefs.saveHistoryEnabled) prefs
+                else {
+                    val filtered = prefs.history.filterNot { it.url == cleanUrl }
+                    val next = listOf(BrowserHistoryEntry(url = cleanUrl, title = title.ifBlank { cleanUrl })) + filtered
+                    prefs.copy(history = next.take(150))
+                }
+            }
+        }
+    }
+
+    fun deleteBrowserHistoryEntry(visitedAtMillis: Long) {
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { prefs ->
+                prefs.copy(history = prefs.history.filterNot { it.visitedAtMillis == visitedAtMillis })
+            }
+        }
+    }
+
+    fun clearBrowserHistory() {
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { it.copy(history = emptyList()) }
+            emitToast(if (settings.value.language == AppLanguage.AR) "تم مسح سجل المتصفح" else "Browsing history cleared")
+        }
+    }
+
+    fun setBrowserSearchEngine(engine: BrowserSearchEngine) {
+        viewModelScope.launch { container.preferences.updateBrowserPrefs { it.copy(searchEngine = engine) } }
+    }
+
+    fun setBrowserForceDark(enabled: Boolean) {
+        viewModelScope.launch { container.preferences.updateBrowserPrefs { it.copy(forceDarkWebpages = enabled) } }
+    }
+
+    fun setBrowserTextZoom(percent: Int) {
+        viewModelScope.launch { container.preferences.updateBrowserPrefs { it.copy(textZoomPercent = percent.coerceIn(80, 150)) } }
+    }
+
+    fun setBrowserHomepage(url: String) {
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { it.copy(homepageUrl = url.trim().ifBlank { "https://www.google.com" }) }
+            emitToast(if (settings.value.language == AppLanguage.AR) "تم حفظ الصفحة الرئيسية" else "Homepage saved")
+        }
+    }
+
+    fun setBrowserDataSaver(enabled: Boolean) {
+        viewModelScope.launch { container.preferences.updateBrowserPrefs { it.copy(dataSaverBlockImages = enabled) } }
+    }
+
+    fun toggleAdBlockWhitelist(domain: String) {
+        val clean = domain.trim().lowercase()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { prefs ->
+                val exists = prefs.adBlockWhitelist.contains(clean)
+                val next = if (exists) prefs.adBlockWhitelist - clean else (listOf(clean) + prefs.adBlockWhitelist).distinct()
+                prefs.copy(adBlockWhitelist = next.take(50))
+            }
+        }
+    }
+
+    fun resetEngineSection() {
+        val def = GlobalSettings()
+        viewModelScope.launch {
+            container.preferences.updateSettings {
+                it.copy(
+                    maxConcurrentDownloads = def.maxConcurrentDownloads,
+                    useAria2cAccelerator = def.useAria2cAccelerator,
+                    autoRetryCount = def.autoRetryCount,
+                    autoDetectClipboard = def.autoDetectClipboard,
+                    wifiOnlyDownloads = def.wifiOnlyDownloads,
+                    enableAudioLanguageSelection = def.enableAudioLanguageSelection,
+                    prewarmEngineOnLaunch = def.prewarmEngineOnLaunch,
+                    fastNativeExtractorsEnabled = def.fastNativeExtractorsEnabled
+                )
+            }
+            emitToast(if (settings.value.language == AppLanguage.AR) "تمت إعادة ضبط إعدادات المحرك" else "Engine settings reset")
+        }
+    }
+
+    fun resetPlayerSection() {
+        viewModelScope.launch {
+            container.preferences.updateSettings { it.copy(playerSettings = PlayerSettings()) }
+            emitToast(if (settings.value.language == AppLanguage.AR) "تمت إعادة ضبط إعدادات المشغّل" else "Player settings reset")
+        }
+    }
+
+    fun resetBrowserSection() {
+        val def = BrowserPreferences()
+        viewModelScope.launch {
+            container.preferences.updateBrowserPrefs { current ->
+                def.copy(tabs = current.tabs, activeTabIndex = current.activeTabIndex, bookmarks = current.bookmarks)
+            }
+            emitToast(if (settings.value.language == AppLanguage.AR) "تمت إعادة ضبط إعدادات المتصفح" else "Browser settings reset")
+        }
+    }
+
+    fun buildBackupJsonString(): String {
+        val bundle = MultiDlBackupBundle(
+            settings = settings.value,
+            browserPrefs = browserPrefs.value
+        )
+        return backupJson.encodeToString(bundle)
+    }
+
+    fun importBackupJsonString(rawJson: String) {
+        viewModelScope.launch {
+            val res = runCatching {
+                val bundle = backupJson.decodeFromString<MultiDlBackupBundle>(rawJson)
+                container.preferences.updateSettings { bundle.settings }
+                container.preferences.updateBrowserPrefs { bundle.browserPrefs }
+            }
+            if (res.isSuccess) {
+                emitToast(if (settings.value.language == AppLanguage.AR) "تم استيراد النسخة الاحتياطية بنجاح ✅" else "Backup imported successfully ✅")
+            } else {
+                emitToast(if (settings.value.language == AppLanguage.AR) "فشل استيراد الملف (صيغة غير صالحة)" else "Invalid backup JSON file")
+            }
         }
     }
 

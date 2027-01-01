@@ -13,8 +13,8 @@ android {
         applicationId = "com.multidl.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.0.12"
+        versionCode = 13
+        versionName = "1.0.13"
 
         resourceConfigurations.addAll(listOf("ar", "en"))
     }
@@ -79,6 +79,7 @@ android {
 }
 
 dependencies {
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
     implementation("androidx.media3:media3-common:1.4.1")

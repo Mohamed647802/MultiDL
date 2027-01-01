@@ -46,7 +46,8 @@ data class DownloadProgressUpdate(
     val isMerging: Boolean,
     val isConnecting: Boolean = false,
     val downloadedBytes: Long = 0L,
-    val totalBytes: Long = 0L
+    val totalBytes: Long = 0L,
+    val statusDetail: String = ""
 )
 
 private data class CachedAnalysis(
@@ -190,7 +191,8 @@ class YtDlpEngine(private val context: Context) {
         siteModule: SiteModule,
         siteSettings: SiteSettings,
         useBrowserCookies: Boolean = true,
-        refererUrl: String? = null
+        refererUrl: String? = null,
+        fastNativeExtractorsEnabled: Boolean = true
     ): Result<MediaAnalysisResult> = withContext(Dispatchers.IO) {
         val effectiveModule = if (siteModule.id == SiteId.GENERIC) {
             SiteRegistry.detectForUrl(rawUrl)
@@ -210,9 +212,20 @@ class YtDlpEngine(private val context: Context) {
 
         val isDirect = SiteRegistry.isDirectMediaUrl(url)
 
-        val fastResult: MediaAnalysisResult? = when {
+        val cookieHeaderForFast = if (useBrowserCookies) BrowserCookieHelper.getCookieHeaderForUrl(url) else null
+        val fastResult: MediaAnalysisResult? = if (!fastNativeExtractorsEnabled) {
+            null
+        } else when {
             effectiveModule.id == SiteId.YOUTUBE ->
                 FastNativeExtractor.analyzeYouTubeFast(url, effectiveModule, siteSettings)
+            effectiveModule.id == SiteId.TIKTOK ->
+                FastNativeExtractor.analyzeTikTokFast(url, effectiveModule, siteSettings)
+            effectiveModule.id == SiteId.X_TWITTER ->
+                FastNativeExtractor.analyzeTwitterFast(url, effectiveModule)
+            effectiveModule.id == SiteId.FACEBOOK ->
+                FastNativeExtractor.analyzeFacebookFast(url, effectiveModule, cookieHeaderForFast)
+            effectiveModule.id == SiteId.INSTAGRAM ->
+                FastNativeExtractor.analyzeInstagramFast(url, effectiveModule, cookieHeaderForFast)
             isDirect && url.substringBefore('?').lowercase().endsWith(".m3u8") ->
                 parseHlsMasterPlaylist(url, effectiveModule, null, null, refererUrl)
             isDirect ->
@@ -922,7 +935,44 @@ class YtDlpEngine(private val context: Context) {
             )
             if (fastRes.isSuccess) return@withContext fastRes
             if (isCancelled()) return@withContext Result.failure(InterruptedException("Canceled"))
-            Log.w(tag, "Fast parallel downloader fallback to yt-dlp for $taskId: ${fastRes.exceptionOrNull()?.message}")
+            Log.w(tag, "Fast parallel downloader attempt 1 failed for $taskId: ${fastRes.exceptionOrNull()?.message}")
+            if (siteModule.id == SiteId.YOUTUBE && !isCancelled()) {
+                onProgress(
+                    DownloadProgressUpdate(
+                        progress = 0f,
+                        etaSeconds = -1L,
+                        speedText = "",
+                        isMerging = false,
+                        isConnecting = true,
+                        statusDetail = "Refreshing direct link..."
+                    )
+                )
+                val fresh = FastNativeExtractor.analyzeYouTubeFast(url, siteModule, siteSettings)
+                val matchOpt = if (outputFormat.isAudioOnly) {
+                    fresh?.audioOptions?.firstOrNull { it.outputFormat == outputFormat } ?: fresh?.audioOptions?.firstOrNull()
+                } else {
+                    val targetId = formatSelector.substringBefore('+').substringBefore('/')
+                    fresh?.videoOptions?.firstOrNull { it.formatId == targetId } ?: fresh?.videoOptions?.firstOrNull()
+                }
+                if (matchOpt != null && (!matchOpt.directVideoUrl.isNullOrBlank() || !matchOpt.directAudioUrl.isNullOrBlank())) {
+                    val retryFast = fastDownloader.downloadAndAssemble(
+                        videoUrl = matchOpt.directVideoUrl,
+                        audioUrl = matchOpt.directAudioUrl,
+                        expectedVideoBytes = matchOpt.expectedVideoBytes,
+                        expectedAudioBytes = matchOpt.expectedAudioBytes,
+                        outputFormat = outputFormat,
+                        headers = LinkedHashMap(matchOpt.httpHeaders),
+                        workDir = workDir,
+                        trimStartSec = trimStartSec,
+                        trimEndSec = trimEndSec,
+                        isCancelled = isCancelled,
+                        ensureFfmpegReady = { ensureInitialized() },
+                        onProgress = onProgress
+                    )
+                    if (retryFast.isSuccess) return@withContext retryFast
+                    if (isCancelled()) return@withContext Result.failure(InterruptedException("Canceled"))
+                }
+            }
         }
 
         // 2. YT-DLP FALLBACK / HLS / SUBTITLES PATH (Unified Monotonic Progress + Fast Client)
@@ -932,7 +982,8 @@ class YtDlpEngine(private val context: Context) {
                 etaSeconds = -1L,
                 speedText = "",
                 isMerging = false,
-                isConnecting = true
+                isConnecting = true,
+                statusDetail = "yt-dlp Engine"
             )
         )
         ensureInitialized().getOrElse { return@withContext Result.failure(it) }

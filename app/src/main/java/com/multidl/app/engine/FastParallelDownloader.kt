@@ -10,12 +10,15 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -24,6 +27,19 @@ class FastParallelDownloader(private val context: Context) {
     private val tag = "MultiDL.FastDL"
     private val defaultUa =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(20, 5, TimeUnit.MINUTES))
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     suspend fun downloadAndAssemble(
         videoUrl: String?,
@@ -63,19 +79,28 @@ class FastParallelDownloader(private val context: Context) {
                     isMerging = false,
                     isConnecting = true,
                     downloadedBytes = 0L,
-                    totalBytes = expectedVideoBytes.coerceAtLeast(0L) + expectedAudioBytes.coerceAtLeast(0L)
+                    totalBytes = expectedVideoBytes.coerceAtLeast(0L) + expectedAudioBytes.coerceAtLeast(0L),
+                    statusDetail = "HTTP/2 Direct"
                 )
             )
 
-            val videoProbe = when {
-                !needsVideo -> StreamProbe(0L, false)
-                expectedVideoBytes > 0L -> StreamProbe(expectedVideoBytes, true)
-                else -> probeStream(videoUrl!!, sanitizeHeadersForUrl(videoUrl, headers))
-            }
-            val audioProbe = when {
-                !needsAudio || effectiveAudioUrl.isNullOrBlank() -> StreamProbe(0L, false)
-                expectedAudioBytes > 0L -> StreamProbe(expectedAudioBytes, true)
-                else -> probeStream(effectiveAudioUrl, sanitizeHeadersForUrl(effectiveAudioUrl, headers))
+            // Probe in parallel ONLY if expected bytes are unknown
+            val (videoProbe, audioProbe) = coroutineScope {
+                val vp = async(Dispatchers.IO) {
+                    when {
+                        !needsVideo -> StreamProbe(0L, false)
+                        expectedVideoBytes > 0L -> StreamProbe(expectedVideoBytes, true)
+                        else -> probeStream(videoUrl!!, sanitizeHeadersForUrl(videoUrl, headers))
+                    }
+                }
+                val ap = async(Dispatchers.IO) {
+                    when {
+                        !needsAudio || effectiveAudioUrl.isNullOrBlank() -> StreamProbe(0L, false)
+                        expectedAudioBytes > 0L -> StreamProbe(expectedAudioBytes, true)
+                        else -> probeStream(effectiveAudioUrl, sanitizeHeadersForUrl(effectiveAudioUrl, headers))
+                    }
+                }
+                vp.await() to ap.await()
             }
 
             val totalExpected = videoProbe.contentLength.coerceAtLeast(0L) + audioProbe.contentLength.coerceAtLeast(0L)
@@ -91,13 +116,13 @@ class FastParallelDownloader(private val context: Context) {
             fun emitProgress(force: Boolean = false) {
                 val now = System.currentTimeMillis()
                 val prev = lastEmitMs.get()
-                if (!force && now - prev < 200L) return
+                if (!force && now - prev < 180L) return
                 if (!lastEmitMs.compareAndSet(prev, now) && !force) return
 
                 val done = downloadedCounter.get()
                 val dt = (now - lastSpeedTimeMs.get()).coerceAtLeast(1L)
                 var speedBps = cachedSpeedBps.get().toDouble()
-                if (dt >= 450L) {
+                if (dt >= 400L) {
                     val dBytes = (done - lastSpeedBytes.get()).coerceAtLeast(0L)
                     val inst = dBytes * 1000.0 / dt
                     speedBps = if (speedBps <= 0.0) inst else (speedBps * 0.6 + inst * 0.4)
@@ -128,7 +153,8 @@ class FastParallelDownloader(private val context: Context) {
                         isMerging = false,
                         isConnecting = false,
                         downloadedBytes = done,
-                        totalBytes = totalExpected
+                        totalBytes = totalExpected,
+                        statusDetail = ""
                     )
                 )
             }
@@ -187,7 +213,8 @@ class FastParallelDownloader(private val context: Context) {
                     isMerging = true,
                     isConnecting = false,
                     downloadedBytes = downloadedCounter.get(),
-                    totalBytes = totalExpected
+                    totalBytes = totalExpected,
+                    statusDetail = "FFmpeg Fast Mux"
                 )
             )
 
@@ -283,7 +310,12 @@ class FastParallelDownloader(private val context: Context) {
             if (isCancelled() || parallelRes.exceptionOrNull() is CancellationException) {
                 throw CancellationException("Canceled")
             }
-            Log.w(tag, "Segmented fallback to single stream: ${parallelRes.exceptionOrNull()?.message}")
+            val msg = parallelRes.exceptionOrNull()?.message.orEmpty()
+            // Fail fast on 403/410 so caller can refresh expired URL immediately instead of wasting time
+            if (msg.contains("HTTP 403") || msg.contains("HTTP 410") || msg.contains("HTTP 404")) {
+                throw IllegalStateException(msg)
+            }
+            Log.w(tag, "Segmented fallback to single stream: $msg")
             if (destFile.exists()) destFile.delete()
             downloadedCounter.set(beforeBytes)
         }
@@ -300,28 +332,29 @@ class FastParallelDownloader(private val context: Context) {
             appendQueryRange(url, resumeFrom, totalLen - 1)
         } else url
 
-        val conn = openConnection(
+        val req = buildRequest(
             rawUrl = reqUrl,
             headers = headers,
             rangeStart = if (!isYtCdn && resumeFrom > 0L) resumeFrom else null,
             rangeEnd = null
         )
-        try {
-            val code = conn.responseCode
+
+        client.newCall(req).execute().use { resp ->
+            val code = resp.code
             if (code == 416 && resumeFrom > 0L) {
                 downloadedCounter.addAndGet(resumeFrom)
                 markerFile.createNewFile()
                 onChunk()
                 return
             }
-            if (code !in 200..299) throw IllegalStateException("HTTP $code for stream")
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP $code for stream")
             val append = (resumeFrom > 0L && (code == 206 || isYtCdn))
             if (append) {
                 downloadedCounter.addAndGet(resumeFrom)
                 onChunk()
             }
-
-            conn.inputStream.use { input ->
+            val body = resp.body ?: throw IllegalStateException("Empty stream body")
+            body.byteStream().use { input ->
                 FileOutputStream(destFile, append).use { out ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
@@ -337,8 +370,6 @@ class FastParallelDownloader(private val context: Context) {
                 }
             }
             markerFile.createNewFile()
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -373,20 +404,21 @@ class FastParallelDownloader(private val context: Context) {
                             val chunkEnd = minOf(end, cursor + maxSubChunk - 1)
 
                             val chunkUrl = if (useQueryRange) appendQueryRange(url, cursor, chunkEnd) else url
-                            val conn = openConnection(
+                            val req = buildRequest(
                                 rawUrl = chunkUrl,
                                 headers = headers,
                                 rangeStart = if (useQueryRange) null else cursor,
                                 rangeEnd = if (useQueryRange) null else chunkEnd
                             )
-                            try {
-                                val code = conn.responseCode
-                                val ok = if (useQueryRange) code in 200..299
+                            client.newCall(req).execute().use { resp ->
+                                val code = resp.code
+                                val ok = if (useQueryRange) resp.isSuccessful
                                 else code == 206 || (code == 200 && cursor == 0L && chunkEnd == totalLen - 1)
                                 if (!ok) throw IllegalStateException("Chunk HTTP $code")
 
+                                val body = resp.body ?: throw IllegalStateException("Empty chunk body")
                                 raf.seek(cursor)
-                                conn.inputStream.use { input ->
+                                body.byteStream().use { input ->
                                     val buf = ByteArray(64 * 1024)
                                     while (true) {
                                         coroutineContext.ensureActive()
@@ -399,8 +431,6 @@ class FastParallelDownloader(private val context: Context) {
                                         onChunk()
                                     }
                                 }
-                            } finally {
-                                conn.disconnect()
                             }
                         }
                     }
@@ -418,53 +448,49 @@ class FastParallelDownloader(private val context: Context) {
 
     private fun probeStream(url: String, headers: Map<String, String>): StreamProbe {
         return runCatching {
-            val conn = openConnection(url, headers, rangeStart = 0L, rangeEnd = 0L)
-            try {
-                val code = conn.responseCode
-                val acceptRanges = conn.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                val contentRange = conn.getHeaderField("Content-Range")
+            val req = buildRequest(url, headers, rangeStart = 0L, rangeEnd = 0L)
+            client.newCall(req).execute().use { resp ->
+                val code = resp.code
+                val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                val contentRange = resp.header("Content-Range")
                 val totalFromRange = contentRange?.substringAfter('/')?.toLongOrNull()
+                val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                 val len = when {
                     totalFromRange != null && totalFromRange > 0L -> totalFromRange
-                    code == 200 && conn.contentLengthLong > 0L -> conn.contentLengthLong
+                    code == 200 && contentLen > 0L -> contentLen
                     else -> -1L
                 }
                 StreamProbe(len, code == 206 || acceptRanges)
-            } finally {
-                conn.disconnect()
             }
         }.getOrDefault(StreamProbe(-1L, false))
     }
 
-    private fun openConnection(
+    private fun buildRequest(
         rawUrl: String,
         headers: Map<String, String>,
         rangeStart: Long?,
         rangeEnd: Long?
-    ): HttpURLConnection {
-        return (URL(rawUrl).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 8_000
-            readTimeout = 15_000
-            setRequestProperty("User-Agent", headers["User-Agent"] ?: defaultUa)
-            setRequestProperty("Accept", "*/*")
-            setRequestProperty("Accept-Encoding", "identity")
-            headers.forEach { (k, v) ->
-                if (!k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
-                    setRequestProperty(k, v)
-                }
-            }
-            if (rangeStart != null) {
-                val rangeVal = if (rangeEnd != null) "bytes=$rangeStart-$rangeEnd" else "bytes=$rangeStart-"
-                setRequestProperty("Range", rangeVal)
+    ): Request {
+        val b = Request.Builder()
+            .url(rawUrl)
+            .header("User-Agent", headers["User-Agent"] ?: defaultUa)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+        headers.forEach { (k, v) ->
+            if (!k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
+                b.header(k, v)
             }
         }
+        if (rangeStart != null) {
+            val rangeVal = if (rangeEnd != null) "bytes=$rangeStart-$rangeEnd" else "bytes=$rangeStart-"
+            b.header("Range", rangeVal)
+        }
+        return b.build()
     }
 
     private fun locateFfmpegBinary(): String? {
         val nativeLib = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
         if (nativeLib.exists()) return nativeLib.absolutePath
-
         val baseDir = File(context.noBackupFilesDir, "youtubedl-android")
         if (baseDir.exists()) {
             val found = baseDir.walkTopDown().firstOrNull { f ->

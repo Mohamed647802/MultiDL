@@ -198,6 +198,34 @@ private fun MultiDLRoot(
     val isUpdatingEngine by viewModel.isUpdatingEngine.collectAsState()
     val engineUpdateStatus by viewModel.engineUpdateStatus.collectAsState()
     val capturedStreams by viewModel.capturedStreams.collectAsState()
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(viewModel.buildBackupJsonString().toByteArray(Charsets.UTF_8))
+                }
+                viewModel.emitToast(if (strings.isArabic) "تم حفظ النسخة الاحتياطية بنجاح ✅" else "Backup saved successfully ✅")
+            }.onFailure {
+                viewModel.emitToast(if (strings.isArabic) "تعذر حفظ الملف" else "Failed to save backup")
+            }
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                viewModel.importBackupJsonString(text)
+            }.onFailure {
+                viewModel.emitToast(if (strings.isArabic) "تعذر قراءة الملف" else "Failed to read backup")
+            }
+        }
+    }
     val externalOpenCounter by viewModel.externalOpenCounter.collectAsState()
     val playingTaskId by viewModel.playingTaskId.collectAsState()
 
@@ -385,6 +413,7 @@ private fun MultiDLRoot(
                         onUrlChanged = viewModel::updateUrlInput,
                         onClearUrl = viewModel::clearUrlInput,
                         onAnalyze = viewModel::analyzeCurrentUrl,
+                        onCancelAnalysis = viewModel::cancelAnalysis,
                         onSelectSearchResult = viewModel::selectSearchResult,
                         onImportBatchTxt = { txtBatchPicker.launch(arrayOf("text/plain")) },
                         onOpenBrowserSniffer = { navigateTo(AppTab.BROWSER) },
@@ -439,6 +468,7 @@ private fun MultiDLRoot(
                         isUpdatingEngine = isUpdatingEngine,
                         engineUpdateStatus = engineUpdateStatus,
                         onSetLanguage = viewModel::setLanguage,
+                        onSetSettingsLayoutMode = viewModel::setSettingsLayoutMode,
                         onSetSaveMode = viewModel::setGlobalSaveMode,
                         onPickDefaultFolder = {
                             folderPickTarget = FolderPickTarget.GLOBAL_DEFAULT
@@ -453,11 +483,27 @@ private fun MultiDLRoot(
                         onSetWifiOnly = viewModel::setWifiOnly,
                         onSetUseBrowserCookies = viewModel::setUseBrowserCookies,
                         onSetEnableAudioLang = viewModel::setEnableAudioLanguageSelection,
+                        onSetPrewarmEngine = viewModel::setPrewarmEngineOnLaunch,
+                        onSetFastNativeExtractors = viewModel::setFastNativeExtractorsEnabled,
                         onSetBrowserAdBlock = viewModel::setBrowserAdBlock,
                         onSetBrowserPopupBlock = viewModel::setBrowserPopupBlock,
+                        onSetBrowserAutoHideBars = viewModel::setBrowserAutoHideBars,
+                        onSetBrowserSaveHistory = viewModel::setBrowserSaveHistory,
+                        onClearBrowserHistory = viewModel::clearBrowserHistory,
+                        onSetBrowserSearchEngine = viewModel::setBrowserSearchEngine,
+                        onSetBrowserForceDark = viewModel::setBrowserForceDark,
+                        onSetBrowserTextZoom = viewModel::setBrowserTextZoom,
+                        onSetBrowserHomepage = viewModel::setBrowserHomepage,
+                        onSetBrowserDataSaver = viewModel::setBrowserDataSaver,
+                        onToggleAdBlockWhitelist = viewModel::toggleAdBlockWhitelist,
                         onClearBrowserData = viewModel::clearBrowserCacheAndCookies,
                         onCleanTempFiles = viewModel::cleanTempFiles,
                         onUpdatePlayerSettings = viewModel::updatePlayerSettings,
+                        onResetEngineSection = viewModel::resetEngineSection,
+                        onResetPlayerSection = viewModel::resetPlayerSection,
+                        onResetBrowserSection = viewModel::resetBrowserSection,
+                        onExportBackupJson = { backupExportLauncher.launch("MultiDL_Backup_v1.0.13.json") },
+                        onImportBackupJson = { backupImportLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                         onUpdateSiteQuality = viewModel::updateSiteDefaultQuality,
                         onUpdateSiteFormat = viewModel::updateSiteDefaultFormat,
                         onUpdateSiteNoWatermark = viewModel::updateSiteNoWatermark,
@@ -491,6 +537,12 @@ private fun MultiDLRoot(
                             onSetDesktopMode = viewModel::setBrowserDesktopMode,
                             onSetAdBlock = viewModel::setBrowserAdBlock,
                             onSetPopupBlock = viewModel::setBrowserPopupBlock,
+                            onSetForceDarkWebpages = viewModel::setBrowserForceDark,
+                            onSetDataSaverImages = viewModel::setBrowserDataSaver,
+                            onToggleAdBlockWhitelist = viewModel::toggleAdBlockWhitelist,
+                            onRecordHistory = viewModel::recordBrowserHistory,
+                            onDeleteHistoryEntry = viewModel::deleteBrowserHistoryEntry,
+                            onClearHistory = viewModel::clearBrowserHistory,
                             onClearCacheAndCookies = viewModel::clearBrowserCacheAndCookies,
                             onToggleBookmark = viewModel::toggleBrowserBookmark,
                             onStreamDetected = viewModel::recordCapturedStream,

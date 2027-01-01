@@ -102,6 +102,7 @@ fun SiteWorkspaceScreen(
     onUrlChanged: (String) -> Unit,
     onClearUrl: () -> Unit,
     onAnalyze: () -> Unit,
+    onCancelAnalysis: () -> Unit,
     onSelectSearchResult: (SearchResultItem) -> Unit,
     onImportBatchTxt: () -> Unit,
     onOpenBrowserSniffer: () -> Unit,
@@ -309,6 +310,20 @@ fun SiteWorkspaceScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     if (supportsSmartSearch) strings.searchOrAnalyze else strings.analyze,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        if (isBusy) {
+                            OutlinedButton(
+                                onClick = onCancelAnalysis,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, com.multidl.app.ui.theme.AppDanger.copy(alpha = 0.7f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (strings.isArabic) "إلغاء التحليل" else "Cancel Analysis",
+                                    color = com.multidl.app.ui.theme.AppDanger,
                                     fontWeight = FontWeight.Bold
                                 )
                             }

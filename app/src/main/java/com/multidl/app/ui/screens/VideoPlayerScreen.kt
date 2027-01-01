@@ -1,21 +1,32 @@
 package com.multidl.app.ui.screens
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +48,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -45,6 +57,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -61,6 +74,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -68,6 +83,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -80,6 +97,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,12 +105,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
@@ -131,8 +151,12 @@ import com.multidl.app.ui.theme.AppSurfaceElevated
 import com.multidl.app.ui.theme.AppTextPrimary
 import com.multidl.app.ui.theme.AppTextSecondary
 import com.multidl.app.ui.theme.AppWarning
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.math.abs
 
@@ -143,6 +167,12 @@ private enum class GestureDragMode {
     VOLUME,
     HORIZONTAL_SEEK
 }
+
+private data class SubtitleCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String
+)
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -190,6 +220,7 @@ private fun VideoPlayerContent(
     val activity = context as? Activity
     val mainActivity = context as? MainActivity
     val lifecycleOwner = context as? LifecycleOwner
+    val coroutineScope = rememberCoroutineScope()
     val isInPipMode = mainActivity?.isInPipModeState?.value == true
 
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
@@ -217,6 +248,18 @@ private fun VideoPlayerContent(
     var videoHeight by remember { mutableIntStateOf(0) }
     var videoPixelRatio by remember { mutableFloatStateOf(1f) }
     var autoRotatedForTaskId by remember { mutableStateOf<String?>(null) }
+
+    // Pinch-to-Zoom state
+    var pinchScale by remember(currentTask.id) { mutableFloatStateOf(1.0f) }
+
+    // Subtitles (CC / SRT / VTT) state
+    var subtitleCues by remember(currentTask.id) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var subtitlesEnabled by remember(currentTask.id) { mutableStateOf(true) }
+    var subtitleFontSizeSp by remember(playerSettings.subtitleFontSizeSp) {
+        mutableIntStateOf(playerSettings.subtitleFontSizeSp.coerceIn(12, 32))
+    }
+    var subtitleFileName by remember(currentTask.id) { mutableStateOf<String?>(null) }
+    var showSubtitleDialog by remember { mutableStateOf(false) }
 
     var controlsVisible by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
@@ -252,6 +295,28 @@ private fun VideoPlayerContent(
         hudLabel = label
         hudIconType = type
         hudTrigger = System.currentTimeMillis()
+    }
+
+    val subtitlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            coroutineScope.launch(Dispatchers.IO) {
+                val parsed = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                        parseSrtOrVtt(it.readText())
+                    }.orEmpty()
+                }.getOrDefault(emptyList())
+                withContext(Dispatchers.Main) {
+                    if (parsed.isNotEmpty()) {
+                        subtitleCues = parsed
+                        subtitlesEnabled = true
+                        subtitleFileName = uri.lastPathSegment?.substringAfterLast('/') ?: "Subtitle"
+                        showHud("CC: ${parsed.size} lines")
+                    } else {
+                        showHud(if (useEnglishUi) "Invalid subtitle file" else "ملف ترجمة غير صالح")
+                    }
+                }
+            }
+        }
     }
 
     val seekStepSec = playerSettings.seekStepSeconds.coerceIn(3, 60)
@@ -315,6 +380,39 @@ private fun VideoPlayerContent(
         return null
     }
 
+    fun captureCleanFrameSnapshot() {
+        val uri = resolveTaskUri(currentTask)
+        if (uri == null || isAudioOnly) return
+        val posUs = (exoPlayer.currentPosition.coerceAtLeast(0L)) * 1000L
+        val titleSafe = currentTask.title.replace(Regex("[\\\\/:*?\"<>|\\r\\n]"), "_").take(50).ifBlank { "Frame" }
+        showHud(if (useEnglishUi) "Capturing..." else "جاري التقاط اللقطة...")
+        coroutineScope.launch(Dispatchers.IO) {
+            val ok = runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    val bmp = retriever.getFrameAtTime(posUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                        ?: retriever.getFrameAtTime(posUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: return@runCatching false
+                    saveSnapshotToGallery(context, bmp, "${titleSafe}_${System.currentTimeMillis()}.jpg")
+                    bmp.recycle()
+                    true
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                showHud(
+                    if (ok) {
+                        if (useEnglishUi) "Snapshot saved to Gallery 📸" else "تم حفظ اللقطة في المعرض 📸"
+                    } else {
+                        if (useEnglishUi) "Snapshot failed" else "تعذر التقاط الصورة"
+                    }
+                )
+            }
+        }
+    }
+
     fun switchTrack(newIndex: Int) {
         if (newIndex !in safePlaylist.indices || newIndex == currentIndex) return
         if (playerSettings.rememberPlaybackPosition) {
@@ -327,6 +425,10 @@ private fun VideoPlayerContent(
         playerError = null
         loopStartMs = null
         loopEndMs = null
+        pinchScale = 1.0f
+        subtitleCues = emptyList()
+        subtitleFileName = null
+
         val uri = resolveTaskUri(task)
         if (uri == null) {
             playerError = if (useEnglishUi) "File not found on device" else "الملف غير موجود على الجهاز"
@@ -343,9 +445,23 @@ private fun VideoPlayerContent(
         exoPlayer.prepare()
         if (savedPos > 0L) exoPlayer.seekTo(savedPos)
         exoPlayer.playWhenReady = true
+
+        // Auto-discover companion .srt file in Downloads/MultiDL/Subtitles or next to video
+        coroutineScope.launch(Dispatchers.IO) {
+            val found = findCompanionSubtitleFile(task)
+            if (found != null) {
+                val parsed = runCatching { parseSrtOrVtt(found.readText(Charsets.UTF_8)) }.getOrDefault(emptyList())
+                if (parsed.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        subtitleCues = parsed
+                        subtitleFileName = found.name
+                        subtitlesEnabled = true
+                    }
+                }
+            }
+        }
     }
 
-    // Immersive fullscreen & clean teardown
     DisposableEffect(activity) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -370,7 +486,6 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Lifecycle awareness for Background Audio vs Pause on minimize (respects PiP)
     DisposableEffect(lifecycleOwner, playerSettings.backgroundAudioPlayback) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
@@ -384,7 +499,6 @@ private fun VideoPlayerContent(
         onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
 
-    // ExoPlayer listener (playback state, video size, auto-next, audio boost session)
     DisposableEffect(exoPlayer, currentIndex, safePlaylist.size, playerSettings.autoPlayNext, repeatOne) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -451,7 +565,6 @@ private fun VideoPlayerContent(
         applyAudioBoost(exoPlayer.audioSessionId, audioBoostPercent)
     }
 
-    // Position ticker + A-B Loop enforcement + auto-save
     LaunchedEffect(exoPlayer, currentTask.id, loopStartMs, loopEndMs) {
         var ticks = 0
         while (true) {
@@ -471,11 +584,10 @@ private fun VideoPlayerContent(
             if (ticks % 12 == 0 && durationMs > 0L && playerSettings.rememberPlaybackPosition) {
                 PlayerPositionStore.savePosition(context, currentTask.id, currentPosMs, durationMs)
             }
-            delay(250L)
+            delay(200L)
         }
     }
 
-    // Auto-hide controls after configurable timeout
     LaunchedEffect(controlsVisible, isPlaying, isLocked, isAudioOnly, isInPipMode, playerSettings.controlsTimeoutSeconds) {
         if (controlsVisible && isPlaying && !isLocked && !isAudioOnly && !isInPipMode) {
             delay(playerSettings.controlsTimeoutSeconds.coerceIn(2, 12) * 1000L)
@@ -483,7 +595,6 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Auto-hide gesture HUD
     LaunchedEffect(hudTrigger) {
         if (hudTrigger > 0L) {
             delay(1000L)
@@ -491,7 +602,6 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Sleep timer countdown
     LaunchedEffect(sleepRemainingSec) {
         if (sleepRemainingSec > 0L) {
             delay(1000L)
@@ -547,6 +657,11 @@ private fun VideoPlayerContent(
         }
     }
 
+    val activeSubtitleText = remember(subtitleCues, subtitlesEnabled, currentPosMs) {
+        if (!subtitlesEnabled || subtitleCues.isEmpty()) null
+        else subtitleCues.firstOrNull { currentPosMs in it.startMs..it.endMs }?.text
+    }
+
     BackHandler(enabled = !isInPipMode) {
         if (isLocked) {
             showHud(if (useEnglishUi) "Unlock screen first" else "افتح قفل الشاشة أولاً")
@@ -560,7 +675,26 @@ private fun VideoPlayerContent(
             .fillMaxSize()
             .background(Color.Black)
             .onSizeChanged { containerSize = it }
-            // Tap, Double-Tap Seek (inside video frame), Long-Press Speed Boost (inside video frame)
+            // Dedicated 2-finger Pinch-to-Zoom (ONLY consumes when >= 2 pointers pressed, zero conflict with 1-finger gestures!)
+            .pointerInput(isLocked, isInPipMode, isAudioOnly, playerSettings.pinchToZoomEnabled) {
+                if (!playerSettings.pinchToZoomEnabled || isAudioOnly) return@pointerInput
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2 && !isLocked && !isInPipMode) {
+                            val zoomChange = event.calculateZoom()
+                            if (abs(zoomChange - 1f) > 0.005f) {
+                                pinchScale = (pinchScale * zoomChange).coerceIn(1.0f, 3.0f)
+                                showHud("Zoom: ${(pinchScale * 100).toInt()}%")
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            // Tap, Double-Tap Seek (inside video frame), Long-Press Speed Boost (ANYWHERE on screen by default!)
             .pointerInput(isLocked, isInPipMode, videoRect, playerSettings, seekStepMs) {
                 detectTapGestures(
                     onPress = {
@@ -586,12 +720,14 @@ private fun VideoPlayerContent(
                     },
                     onLongPress = { offset ->
                         if (isLocked || isInPipMode || !playerSettings.longPressSpeedEnabled) return@detectTapGestures
-                        if (!isInsideGestureZone(offset)) return@detectTapGestures
+                        if (!playerSettings.longPressAnywhereOnScreen && !isInsideGestureZone(offset)) {
+                            return@detectTapGestures
+                        }
                         isLongPressBoosting = true
                     }
                 )
             }
-            // Unified Drag Gesture: Brightness (Left inside video), Volume (Right inside video), Horizontal Seek (inside video)
+            // Unified 1-finger Drag: Brightness (Left in video frame), Volume (Right in video frame), Horizontal Seek
             .pointerInput(isLocked, isInPipMode, videoRect, playerSettings, activity) {
                 var mode = GestureDragMode.NONE
                 var totalDx = 0f
@@ -684,15 +820,13 @@ private fun VideoPlayerContent(
                         mode = GestureDragMode.NONE
                     },
                     onDragCancel = {
-                        if (mode == GestureDragMode.HORIZONTAL_SEEK) {
-                            isSeeking = false
-                        }
+                        if (mode == GestureDragMode.HORIZONTAL_SEEK) isSeeking = false
                         mode = GestureDragMode.NONE
                     }
                 )
             }
     ) {
-        // 1. Video Surface OR Audio Artwork View
+        // 1. Video Surface (with Pinch-to-Zoom graphicsLayer) OR Audio Artwork View
         if (!isAudioOnly) {
             AndroidView(
                 factory = { ctx ->
@@ -711,7 +845,12 @@ private fun VideoPlayerContent(
                     pv.player = exoPlayer
                     pv.resizeMode = resizeMode
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = pinchScale,
+                        scaleY = pinchScale
+                    )
             )
         } else {
             Column(
@@ -758,12 +897,61 @@ private fun VideoPlayerContent(
             }
         }
 
-        // 2. Buffering indicator
+        // 2. Active Subtitle Overlay (CC)
+        if (!activeSubtitleText.isNullOrBlank() && !isInPipMode) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(
+                        start = 20.dp,
+                        end = 20.dp,
+                        bottom = if (controlsVisible && !isLocked) 118.dp else 28.dp
+                    )
+            ) {
+                Text(
+                    text = activeSubtitleText,
+                    color = Color.White,
+                    fontSize = subtitleFontSizeSp.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        // 3. Quick Reset Zoom Pill when pinched
+        if (pinchScale > 1.03f && !isInPipMode && !isLocked) {
+            Surface(
+                onClick = {
+                    pinchScale = 1.0f
+                    showHud("Zoom: 100%")
+                },
+                color = AppSurface.copy(alpha = 0.85f),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, AppPrimary),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 58.dp, end = 14.dp)
+            ) {
+                Text(
+                    text = "${(pinchScale * 100).toInt()}% ↺",
+                    color = AppPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        // 4. Buffering indicator
         if (isBuffering && playerError == null && !isInPipMode) {
             CircularProgressIndicator(color = AppPrimary, modifier = Modifier.align(Alignment.Center))
         }
 
-        // 3. Error Overlay
+        // 5. Error Overlay
         if (!isInPipMode) {
             playerError?.let { err ->
                 Surface(
@@ -800,7 +988,7 @@ private fun VideoPlayerContent(
             }
         }
 
-        // 4. Long-Press Speed Boost Active Pill
+        // 6. Long-Press Speed Boost Active Pill
         AnimatedVisibility(
             visible = isLongPressBoosting && !isInPipMode,
             enter = fadeIn(),
@@ -811,7 +999,7 @@ private fun VideoPlayerContent(
                 .padding(top = 20.dp)
         ) {
             Surface(
-                color = AppPrimary.copy(alpha = 0.92f),
+                color = AppPrimary.copy(alpha = 0.94f),
                 shape = RoundedCornerShape(24.dp)
             ) {
                 Row(
@@ -830,7 +1018,7 @@ private fun VideoPlayerContent(
             }
         }
 
-        // 5. Gesture / Status HUD Pill
+        // 7. Gesture / Status HUD Pill
         AnimatedVisibility(
             visible = hudLabel != null && !isLongPressBoosting && !isInPipMode,
             enter = fadeIn(),
@@ -860,7 +1048,7 @@ private fun VideoPlayerContent(
             }
         }
 
-        // 6. Screen Lock Button (when locked)
+        // 8. Screen Lock Button (when locked)
         if (isLocked && controlsVisible && !isInPipMode) {
             Surface(
                 color = Color.Black.copy(alpha = 0.72f),
@@ -879,7 +1067,7 @@ private fun VideoPlayerContent(
             }
         }
 
-        // 7. Full Controls Overlay (LTR English-style layout when enabled; hidden in PiP)
+        // 9. Full Controls Overlay
         AnimatedVisibility(
             visible = !isLocked && !isInPipMode && (controlsVisible || isAudioOnly),
             enter = fadeIn(),
@@ -898,16 +1086,16 @@ private fun VideoPlayerContent(
                         )
                     )
             ) {
-                // Top Bar: Back | Title | PiP | Info | Sleep | Share | External
+                // Top Bar: Back | Title | Snapshot | CC | PiP | Info | Sleep | Share
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
                         .statusBarsPadding()
-                        .padding(horizontal = 6.dp, vertical = 6.dp)
+                        .padding(horizontal = 4.dp, vertical = 6.dp)
                 ) {
-                    IconButton(onClick = onClose) {
+                    IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -928,43 +1116,56 @@ private fun VideoPlayerContent(
                         Text(text = meta, color = AppTextSecondary, fontSize = 11.sp, maxLines = 1)
                     }
 
-                    if (!isAudioOnly && playerSettings.pipEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        IconButton(onClick = {
-                            mainActivity?.enterVideoPipMode(
-                                videoWidth.takeIf { it > 0 } ?: 16,
-                                videoHeight.takeIf { it > 0 } ?: 9
-                            )
-                        }) {
-                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White, modifier = Modifier.size(21.dp))
+                    if (!isAudioOnly && playerSettings.showSnapshotButton) {
+                        IconButton(onClick = { captureCleanFrameSnapshot() }, modifier = Modifier.size(38.dp)) {
+                            Icon(Icons.Rounded.PhotoCamera, contentDescription = "Snapshot", tint = Color.White, modifier = Modifier.size(20.dp))
                         }
                     }
 
-                    IconButton(onClick = { showInfoDialog = true }) {
-                        Icon(Icons.Rounded.Info, contentDescription = "Info", tint = Color.White, modifier = Modifier.size(21.dp))
+                    if (!isAudioOnly) {
+                        IconButton(onClick = { showSubtitleDialog = true }, modifier = Modifier.size(38.dp)) {
+                            Icon(
+                                Icons.Rounded.ClosedCaption,
+                                contentDescription = "Subtitles",
+                                tint = if (subtitlesEnabled && subtitleCues.isNotEmpty()) AppPrimary else Color.White,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
                     }
 
-                    IconButton(onClick = { showSleepDialog = true }) {
+                    if (!isAudioOnly && playerSettings.pipEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        IconButton(
+                            onClick = {
+                                mainActivity?.enterVideoPipMode(
+                                    videoWidth.takeIf { it > 0 } ?: 16,
+                                    videoHeight.takeIf { it > 0 } ?: 9
+                                )
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White, modifier = Modifier.size(20.dp))
+                        }
+                    }
+
+                    IconButton(onClick = { showInfoDialog = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Rounded.Info, contentDescription = "Info", tint = Color.White, modifier = Modifier.size(19.dp))
+                    }
+
+                    IconButton(onClick = { showSleepDialog = true }, modifier = Modifier.size(36.dp)) {
                         Icon(
                             Icons.Rounded.Timer,
                             contentDescription = "Sleep Timer",
                             tint = if (sleepRemainingSec > 0L) AppPrimary else Color.White,
-                            modifier = Modifier.size(21.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
 
-                    IconButton(onClick = { onShare(currentTask) }) {
-                        Icon(Icons.Rounded.Share, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(20.dp))
-                    }
-
-                    IconButton(onClick = {
-                        exoPlayer.pause()
-                        onOpenExternal(currentTask)
-                    }) {
-                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "External", tint = Color.White, modifier = Modifier.size(20.dp))
+                    IconButton(onClick = { onShare(currentTask) }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Rounded.Share, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(19.dp))
                     }
                 }
 
-                // Center Transport: Prev | -Ns | Play/Pause | +Ns | Next (Strict LTR!)
+                // Center Transport: Prev | -Ns | Play/Pause | +Ns | Next
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1050,7 +1251,7 @@ private fun VideoPlayerContent(
                     }
                 }
 
-                // Bottom Bar: LTR Seekbar + Pro Tool Strip (Lock, Speed, Boost, A-B Loop, Repeat, Resize, Rotate)
+                // Bottom Bar: Seekbar + Tool Strip
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1159,6 +1360,7 @@ private fun VideoPlayerContent(
                         if (!isAudioOnly) {
                             IconButton(onClick = {
                                 resizeModeIndex = (resizeModeIndex + 1) % 3
+                                pinchScale = 1.0f
                                 showHud(resizeLabel)
                             }) {
                                 Icon(Icons.Rounded.AspectRatio, contentDescription = "Resize", tint = Color.White, modifier = Modifier.size(21.dp))
@@ -1172,6 +1374,60 @@ private fun VideoPlayerContent(
                 }
             }
         }
+    }
+
+    // Subtitles (CC) Dialog
+    if (showSubtitleDialog) {
+        AlertDialog(
+            onDismissRequest = { showSubtitleDialog = false },
+            containerColor = AppSurface,
+            title = { Text(if (useEnglishUi) "Subtitles (CC)" else "الترجمة (CC)", color = AppTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = subtitleFileName ?: (if (useEnglishUi) "No subtitle loaded" else "لا توجد ترجمة محمّلة"),
+                            color = AppTextSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = subtitlesEnabled,
+                            onCheckedChange = { subtitlesEnabled = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = AppPrimary)
+                        )
+                    }
+                    Button(
+                        onClick = { subtitlePicker.launch(arrayOf("*/*")) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AppPrimary),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (useEnglishUi) "Load .SRT / .VTT File" else "اختيار ملف ترجمة (.srt / .vtt)", fontWeight = FontWeight.Bold)
+                    }
+                    Text(if (useEnglishUi) "Font Size" else "حجم خط الترجمة", color = AppTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(14, 18, 22, 26).forEach { sp ->
+                            FilterChip(
+                                selected = subtitleFontSizeSp == sp,
+                                onClick = { subtitleFontSizeSp = sp },
+                                label = { Text("${sp}sp", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AppPrimary.copy(alpha = 0.22f),
+                                    selectedLabelColor = AppPrimary
+                                )
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSubtitleDialog = false }) {
+                    Text(if (useEnglishUi) "Done" else "تم", color = AppPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 
     // Speed Selection Dialog
@@ -1214,7 +1470,7 @@ private fun VideoPlayerContent(
         )
     }
 
-    // Audio Boost Dialog (100% - 200%)
+    // Audio Boost Dialog
     if (showBoostDialog) {
         val levels = listOf(100, 125, 150, 175, 200)
         AlertDialog(
@@ -1256,13 +1512,7 @@ private fun VideoPlayerContent(
 
     // Sleep Timer Dialog
     if (showSleepDialog) {
-        val options = listOf(
-            0L to "Off",
-            15L * 60L to "15 min",
-            30L * 60L to "30 min",
-            45L * 60L to "45 min",
-            60L * 60L to "60 min"
-        )
+        val options = listOf(0L to "Off", 15L * 60L to "15 min", 30L * 60L to "30 min", 45L * 60L to "45 min", 60L * 60L to "60 min")
         AlertDialog(
             onDismissRequest = { showSleepDialog = false },
             containerColor = AppSurface,
@@ -1299,7 +1549,7 @@ private fun VideoPlayerContent(
         )
     }
 
-    // Technical Media Info Dialog
+    // Media Info Dialog
     if (showInfoDialog) {
         val vf = exoPlayer.videoFormat
         val af = exoPlayer.audioFormat
@@ -1313,9 +1563,7 @@ private fun VideoPlayerContent(
             if (af != null) {
                 add("Audio: ${af.sampleRate} Hz • ${af.channelCount}ch (${af.codecs ?: af.sampleMimeType ?: "—"})")
             }
-            if (currentTask.outputFileSizeBytes > 0L) {
-                add("Size: ${formatBytes(currentTask.outputFileSizeBytes)}")
-            }
+            if (currentTask.outputFileSizeBytes > 0L) add("Size: ${formatBytes(currentTask.outputFileSizeBytes)}")
             add("Folder: ${currentTask.targetFolderLabel}")
         }
         AlertDialog(
@@ -1330,12 +1578,88 @@ private fun VideoPlayerContent(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showInfoDialog = false }) {
-                    Text("OK", color = AppPrimary, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        showInfoDialog = false
+                        exoPlayer.pause()
+                        onOpenExternal(currentTask)
+                    }) {
+                        Text("External", color = AppSecondary, fontWeight = FontWeight.Bold)
+                    }
+                    TextButton(onClick = { showInfoDialog = false }) {
+                        Text("OK", color = AppPrimary, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         )
     }
+}
+
+private fun saveSnapshotToGallery(context: Context, bitmap: Bitmap, fileName: String) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MultiDL")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+        resolver.openOutputStream(uri)?.use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+    } else {
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "MultiDL")
+        if (!dir.exists()) dir.mkdirs()
+        val dest = File(dir, fileName)
+        FileOutputStream(dest).use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf("image/jpeg"), null)
+    }
+}
+
+private fun findCompanionSubtitleFile(task: DownloadTask): File? {
+    val safeName = task.title.replace(Regex("[\\\\/:*?\"<>|\\r\\n]"), "_").trim().take(110)
+    val candidates = mutableListOf<File>()
+    if (!task.outputFilePath.isNullOrBlank()) {
+        val vFile = File(task.outputFilePath)
+        candidates += File(vFile.parentFile, "${vFile.nameWithoutExtension}.srt")
+    }
+    val subDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MultiDL/Subtitles")
+    candidates += File(subDir, "$safeName.srt")
+    return candidates.firstOrNull { it.exists() && it.isFile }
+}
+
+private fun parseSrtOrVtt(raw: String): List<SubtitleCue> {
+    val cues = mutableListOf<SubtitleCue>()
+    val blocks = raw.replace("\r\n", "\n").replace('\r', '\n').split(Regex("\n\\s*\n"))
+    val timeRegex = Regex("(\\d{1,2}:)?(\\d{2}):(\\d{2})[,.](\\d{3})\\s*-->\\s*(\\d{1,2}:)?(\\d{2}):(\\d{2})[,.](\\d{3})")
+
+    fun toMs(hStr: String?, m: String, s: String, ms: String): Long {
+        val h = hStr?.trimEnd(':')?.toLongOrNull() ?: 0L
+        return h * 3600_000L + (m.toLongOrNull() ?: 0L) * 60_000L + (s.toLongOrNull() ?: 0L) * 1000L + (ms.toLongOrNull() ?: 0L)
+    }
+
+    for (block in blocks) {
+        val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val timeIdx = lines.indexOfFirst { timeRegex.containsMatchIn(it) }
+        if (timeIdx == -1) continue
+        val m = timeRegex.find(lines[timeIdx]) ?: continue
+        val start = toMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+        val end = toMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
+        val text = lines.drop(timeIdx + 1)
+            .joinToString("\n")
+            .replace(Regex("<[^>]+>"), "")
+            .trim()
+        if (text.isNotBlank() && end > start) {
+            cues += SubtitleCue(start, end, text)
+        }
+    }
+    return cues
 }
 
 private fun computeVideoRect(

@@ -423,6 +423,9 @@ private fun DownloadTaskCard(
             ) {
                 val stats = buildList {
                     add(statusLabel)
+                    if ((task.status == DownloadStatus.CONNECTING || task.status == DownloadStatus.MERGING) && task.statusDetail.isNotBlank()) {
+                        add(task.statusDetail)
+                    }
                     if (task.status == DownloadStatus.DOWNLOADING) {
                         add("${task.progress.toInt()}%")
                         if (task.totalBytes > 0L) {

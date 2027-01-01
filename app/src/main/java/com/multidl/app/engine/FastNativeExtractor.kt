@@ -23,13 +23,38 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URI
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 object FastNativeExtractor {
 
     private const val TAG = "MultiDL.FastExtract"
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private const val MOBILE_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private const val DESKTOP_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    val sharedHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(9, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     private val YT_VIDEO_ID_PATTERNS = listOf(
         Regex("[?&]v=([a-zA-Z0-9_-]{11})"),
@@ -48,6 +73,9 @@ object FastNativeExtractor {
         return null
     }
 
+    // =========================================================================
+    // 1. YOUTUBE INSTANT EXTRACTOR (InnerTube HTTP/2)
+    // =========================================================================
     fun analyzeYouTubeFast(
         rawUrl: String,
         siteModule: SiteModule,
@@ -107,6 +135,517 @@ object FastNativeExtractor {
         return null
     }
 
+    // =========================================================================
+    // 2. TIKTOK INSTANT EXTRACTOR (< 1.2s, HD No-Watermark + Audio)
+    // =========================================================================
+    fun analyzeTikTokFast(
+        rawUrl: String,
+        siteModule: SiteModule,
+        siteSettings: SiteSettings
+    ): MediaAnalysisResult? {
+        return runCatching {
+            val encoded = URLEncoder.encode(rawUrl.trim(), "UTF-8")
+            val body = getText(
+                "https://www.tikwm.com/api/?url=$encoded&hd=1",
+                extraHeaders = mapOf("Accept" to "application/json")
+            ) ?: return@runCatching null
+
+            val root = json.parseToJsonElement(body).jsonObject
+            val code = root["code"]?.jsonPrimitive?.intOrNull ?: -1
+            if (code != 0) return@runCatching null
+            val data = root["data"]?.jsonObject ?: return@runCatching null
+
+            val title = data["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null } ?: "TikTok Video"
+            val author = data["author"]?.jsonObject?.get("nickname")?.jsonPrimitive?.contentOrNull
+                ?: data["author"]?.jsonObject?.get("unique_id")?.jsonPrimitive?.contentOrNull
+            val duration = data["duration"]?.jsonPrimitive?.longOrNull
+            val cover = data["origin_cover"]?.jsonPrimitive?.contentOrNull
+                ?: data["cover"]?.jsonPrimitive?.contentOrNull
+
+            val hdUrl = data["hdplay"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+            val sdNoWmUrl = data["play"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+            val wmUrl = data["wmplay"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+            val musicUrl = data["music"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+                ?: data["music_info"]?.jsonObject?.get("play")?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+
+            val hdSize = data["hd_size"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
+            val sdSize = data["size"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
+            val wmSize = data["wm_size"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
+
+            val videoOptions = mutableListOf<VideoFormatOption>()
+            val headers = mapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.tiktok.com/")
+
+            if (!hdUrl.isNullOrBlank()) {
+                videoOptions += VideoFormatOption(
+                    formatId = "tt_hd",
+                    label = "HD (1080p • No Watermark)",
+                    height = 1080,
+                    fps = null,
+                    vcodec = "h264",
+                    acodec = "aac",
+                    ext = "mp4",
+                    fileSizeBytes = hdSize,
+                    isAudioOnly = false,
+                    hasEmbeddedAudio = true,
+                    outputFormat = OutputFormat.MP4,
+                    formatSelector = siteModule.buildFormatSelector(1080, OutputFormat.MP4, true),
+                    estimatedTotalBytes = hdSize,
+                    isExactSize = hdSize != null,
+                    directVideoUrl = hdUrl,
+                    directAudioUrl = null,
+                    expectedVideoBytes = hdSize ?: 0L,
+                    httpHeaders = headers
+                )
+            }
+            if (!sdNoWmUrl.isNullOrBlank() && sdNoWmUrl != hdUrl) {
+                videoOptions += VideoFormatOption(
+                    formatId = "tt_sd",
+                    label = "HD (720p • No Watermark)",
+                    height = 720,
+                    fps = null,
+                    vcodec = "h264",
+                    acodec = "aac",
+                    ext = "mp4",
+                    fileSizeBytes = sdSize,
+                    isAudioOnly = false,
+                    hasEmbeddedAudio = true,
+                    outputFormat = OutputFormat.MP4,
+                    formatSelector = siteModule.buildFormatSelector(720, OutputFormat.MP4, true),
+                    estimatedTotalBytes = sdSize,
+                    isExactSize = sdSize != null,
+                    directVideoUrl = sdNoWmUrl,
+                    directAudioUrl = null,
+                    expectedVideoBytes = sdSize ?: 0L,
+                    httpHeaders = headers
+                )
+            }
+            if (!wmUrl.isNullOrBlank() && (!siteSettings.preferNoWatermark || videoOptions.isEmpty())) {
+                videoOptions += VideoFormatOption(
+                    formatId = "tt_wm",
+                    label = "Standard (Watermark)",
+                    height = 576,
+                    fps = null,
+                    vcodec = "h264",
+                    acodec = "aac",
+                    ext = "mp4",
+                    fileSizeBytes = wmSize,
+                    isAudioOnly = false,
+                    hasEmbeddedAudio = true,
+                    outputFormat = OutputFormat.MP4,
+                    formatSelector = "best",
+                    estimatedTotalBytes = wmSize,
+                    isExactSize = wmSize != null,
+                    directVideoUrl = wmUrl,
+                    directAudioUrl = null,
+                    expectedVideoBytes = wmSize ?: 0L,
+                    httpHeaders = headers
+                )
+            }
+
+            if (videoOptions.isEmpty()) return@runCatching null
+
+            val audioOptions = listOf(
+                VideoFormatOption(
+                    formatId = "tt_m4a",
+                    label = "M4A • Original Audio",
+                    height = 0,
+                    fps = null,
+                    vcodec = null,
+                    acodec = "aac",
+                    ext = "m4a",
+                    fileSizeBytes = null,
+                    isAudioOnly = true,
+                    hasEmbeddedAudio = true,
+                    outputFormat = OutputFormat.M4A,
+                    formatSelector = "bestaudio/best",
+                    estimatedTotalBytes = null,
+                    directAudioUrl = musicUrl ?: sdNoWmUrl ?: hdUrl,
+                    httpHeaders = headers
+                ),
+                VideoFormatOption(
+                    formatId = "tt_mp3",
+                    label = "MP3 • High Quality",
+                    height = 0,
+                    fps = null,
+                    vcodec = null,
+                    acodec = "mp3",
+                    ext = "mp3",
+                    fileSizeBytes = null,
+                    isAudioOnly = true,
+                    hasEmbeddedAudio = true,
+                    outputFormat = OutputFormat.MP3,
+                    formatSelector = "bestaudio/best",
+                    estimatedTotalBytes = null,
+                    directAudioUrl = musicUrl ?: sdNoWmUrl ?: hdUrl,
+                    httpHeaders = headers
+                )
+            )
+
+            MediaAnalysisResult(
+                url = rawUrl,
+                siteId = SiteId.TIKTOK,
+                title = title,
+                uploader = author,
+                durationSeconds = duration,
+                thumbnailUrl = cover,
+                isPlaylist = false,
+                isDirectStream = false,
+                videoOptions = videoOptions,
+                audioOptions = audioOptions
+            )
+        }.onFailure {
+            Log.w(TAG, "Fast TikTok failed: ${it.message}")
+        }.getOrNull()
+    }
+
+    // =========================================================================
+    // 3. X / TWITTER INSTANT EXTRACTOR (< 0.9s via FxTwitter / VxTwitter API)
+    // =========================================================================
+    fun analyzeTwitterFast(rawUrl: String, siteModule: SiteModule): MediaAnalysisResult? {
+        val statusMatch = Regex("(?:twitter\\.com|x\\.com)/([^/]+)/status/(\\d+)", RegexOption.IGNORE_CASE)
+            .find(rawUrl) ?: return null
+        val user = statusMatch.groupValues[1]
+        val tweetId = statusMatch.groupValues[2]
+
+        return runCatching {
+            val body = getText("https://api.fxtwitter.com/$user/status/$tweetId", mapOf("Accept" to "application/json"))
+                ?: getText("https://api.vxtwitter.com/$user/status/$tweetId", mapOf("Accept" to "application/json"))
+                ?: return@runCatching null
+
+            val root = json.parseToJsonElement(body).jsonObject
+            val tweet = root["tweet"]?.jsonObject ?: root
+            val text = tweet["text"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
+                ?: "X Video #$tweetId"
+            val author = tweet["author"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                ?: tweet["user_name"]?.jsonPrimitive?.contentOrNull
+                ?: "@$user"
+
+            val videoOptions = mutableListOf<VideoFormatOption>()
+            var duration: Long? = null
+            var thumb: String? = null
+            val seenHeights = mutableSetOf<Int>()
+
+            // FxTwitter structure
+            val fxVideos = tweet["media"]?.jsonObject?.get("videos")?.jsonArray.orEmpty()
+            val firstVideo = fxVideos.firstOrNull()?.jsonObject
+            if (firstVideo != null) {
+                duration = firstVideo["duration"]?.jsonPrimitive?.doubleOrNull?.toLong()
+                thumb = firstVideo["thumbnail_url"]?.jsonPrimitive?.contentOrNull
+                val variants = firstVideo["variants"]?.jsonArray.orEmpty().mapNotNull { it as? JsonObject }
+                variants.filter {
+                    it["content_type"]?.jsonPrimitive?.contentOrNull?.contains("mp4", true) == true
+                }.sortedByDescending {
+                    it["bitrate"]?.jsonPrimitive?.longOrNull ?: 0L
+                }.forEachIndexed { idx, v ->
+                    val vUrl = v["url"]?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
+                    val resMatch = Regex("/(\\d+)x(\\d+)/").find(vUrl)
+                    val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: (1080 - idx * 240).coerceAtLeast(360)
+                    if (seenHeights.add(h)) {
+                        val label = when {
+                            h >= 1080 -> "Full HD (${h}p)"
+                            h >= 720 -> "HD (${h}p)"
+                            else -> "${h}p"
+                        }
+                        videoOptions += VideoFormatOption(
+                            formatId = "x_${h}p",
+                            label = label,
+                            height = h,
+                            fps = null,
+                            vcodec = "h264",
+                            acodec = "aac",
+                            ext = "mp4",
+                            fileSizeBytes = null,
+                            isAudioOnly = false,
+                            hasEmbeddedAudio = true,
+                            outputFormat = OutputFormat.MP4,
+                            formatSelector = "best[height<=$h]/best",
+                            estimatedTotalBytes = null,
+                            directVideoUrl = vUrl,
+                            httpHeaders = mapOf("User-Agent" to MOBILE_UA)
+                        )
+                    }
+                }
+                if (videoOptions.isEmpty()) {
+                    val fallbackUrl = firstVideo["url"]?.jsonPrimitive?.contentOrNull
+                    if (!fallbackUrl.isNullOrBlank()) {
+                        val h = firstVideo["height"]?.jsonPrimitive?.intOrNull ?: 720
+                        videoOptions += VideoFormatOption(
+                            formatId = "x_best",
+                            label = "HD (${h}p)",
+                            height = h,
+                            fps = null,
+                            vcodec = "h264",
+                            acodec = "aac",
+                            ext = "mp4",
+                            fileSizeBytes = null,
+                            isAudioOnly = false,
+                            hasEmbeddedAudio = true,
+                            outputFormat = OutputFormat.MP4,
+                            formatSelector = "best",
+                            estimatedTotalBytes = null,
+                            directVideoUrl = fallbackUrl,
+                            httpHeaders = mapOf("User-Agent" to MOBILE_UA)
+                        )
+                    }
+                }
+            }
+
+            // VxTwitter fallback structure
+            if (videoOptions.isEmpty()) {
+                val vxMedia = tweet["media_extended"]?.jsonArray.orEmpty()
+                    .mapNotNull { it as? JsonObject }
+                    .firstOrNull { it["type"]?.jsonPrimitive?.contentOrNull == "video" }
+                val vxUrl = vxMedia?.get("url")?.jsonPrimitive?.contentOrNull
+                if (!vxUrl.isNullOrBlank()) {
+                    thumb = vxMedia["thumbnail_url"]?.jsonPrimitive?.contentOrNull
+                    duration = (vxMedia["duration_millis"]?.jsonPrimitive?.longOrNull ?: 0L) / 1000L
+                    videoOptions += VideoFormatOption(
+                        formatId = "x_vx",
+                        label = "Best MP4",
+                        height = 720,
+                        fps = null,
+                        vcodec = "h264",
+                        acodec = "aac",
+                        ext = "mp4",
+                        fileSizeBytes = null,
+                        isAudioOnly = false,
+                        hasEmbeddedAudio = true,
+                        outputFormat = OutputFormat.MP4,
+                        formatSelector = "best",
+                        estimatedTotalBytes = null,
+                        directVideoUrl = vxUrl,
+                        httpHeaders = mapOf("User-Agent" to MOBILE_UA)
+                    )
+                }
+            }
+
+            if (videoOptions.isEmpty()) return@runCatching null
+            val firstDirect = videoOptions.first().directVideoUrl
+
+            MediaAnalysisResult(
+                url = rawUrl,
+                siteId = siteModule.id,
+                title = text.take(100),
+                uploader = author,
+                durationSeconds = duration,
+                thumbnailUrl = thumb,
+                isPlaylist = false,
+                isDirectStream = false,
+                videoOptions = videoOptions.sortedByDescending { it.height },
+                audioOptions = defaultAudioList(directAudioUrl = firstDirect)
+            )
+        }.onFailure {
+            Log.w(TAG, "Fast Twitter failed: ${it.message}")
+        }.getOrNull()
+    }
+
+    // =========================================================================
+    // 4. FACEBOOK INSTANT EXTRACTOR (< 1.5s Direct HTML HD/SD Stream Parser)
+    // =========================================================================
+    fun analyzeFacebookFast(
+        rawUrl: String,
+        siteModule: SiteModule,
+        cookieHeader: String? = null
+    ): MediaAnalysisResult? {
+        return runCatching {
+            val headers = linkedMapOf(
+                "User-Agent" to DESKTOP_UA,
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language" to "en-US,en;q=0.9",
+                "Sec-Fetch-Mode" to "navigate"
+            )
+            if (!cookieHeader.isNullOrBlank()) headers["Cookie"] = cookieHeader
+
+            val html = getText(rawUrl, headers, maxBytes = 1_600_000) ?: return@runCatching null
+
+            fun unescapeFb(s: String): String = s
+                .replace("\\/", "/")
+                .replace("\\u0025", "%")
+                .replace("\\u0026", "&")
+                .replace("&amp;", "&")
+                .trim()
+
+            val hdUrl = listOf(
+                Regex("\"browser_native_hd_url\"\\s*:\\s*\"([^\"]+)\""),
+                Regex("\"playable_url_quality_hd\"\\s*:\\s*\"([^\"]+)\""),
+                Regex("\"hd_src_no_ratelimit\"\\s*:\\s*\"([^\"]+)\""),
+                Regex("\"hd_src\"\\s*:\\s*\"([^\"]+)\"")
+            ).firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) }
+                ?.let(::unescapeFb)?.takeIf { it.startsWith("http") }
+
+            val sdUrl = listOf(
+                Regex("\"browser_native_sd_url\"\\s*:\\s*\"([^\"]+)\""),
+                Regex("\"playable_url\"\\s*:\\s*\"([^\"]+)\""),
+                Regex("\"sd_src_no_ratelimit\"\\s*:\\s*\"([^\"]+)\""),
+                Regex("\"sd_src\"\\s*:\\s*\"([^\"]+)\"")
+            ).firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) }
+                ?.let(::unescapeFb)?.takeIf { it.startsWith("http") }
+
+            if (hdUrl == null && sdUrl == null) return@runCatching null
+
+            val title = Regex("<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.trim()
+                ?: Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)?.trim()
+                ?: "Facebook Video"
+
+            val thumb = Regex("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")
+
+            val dlHeaders = buildMap {
+                put("User-Agent", DESKTOP_UA)
+                if (!cookieHeader.isNullOrBlank()) put("Cookie", cookieHeader)
+            }
+
+            val options = mutableListOf<VideoFormatOption>()
+            if (!hdUrl.isNullOrBlank()) {
+                val sz = headContentLength(hdUrl)
+                options += VideoFormatOption(
+                    formatId = "fb_hd",
+                    label = "HD (720p/1080p)",
+                    height = 1080,
+                    fps = null,
+                    vcodec = "h264",
+                    acodec = "aac",
+                    ext = "mp4",
+                    fileSizeBytes = sz,
+                    isAudioOnly = false,
+                    hasEmbeddedAudio = true,
+                    outputFormat = OutputFormat.MP4,
+                    formatSelector = "best[height<=1080]/best",
+                    estimatedTotalBytes = sz,
+                    isExactSize = sz != null,
+                    directVideoUrl = hdUrl,
+                    expectedVideoBytes = sz ?: 0L,
+                    httpHeaders = dlHeaders
+                )
+            }
+            if (!sdUrl.isNullOrBlank() && sdUrl != hdUrl) {
+                val sz = headContentLength(sdUrl)
+                options += VideoFormatOption(
+                    formatId = "fb_sd",
+                    label = "SD (480p)",
+                    height = 480,
+                    fps = null,
+                    vcodec = "h264",
+                    acodec = "aac",
+                    ext = "mp4",
+                    fileSizeBytes = sz,
+                    isAudioOnly = false,
+                    hasEmbeddedAudio = true,
+                    outputFormat = OutputFormat.MP4,
+                    formatSelector = "best[height<=480]/best",
+                    estimatedTotalBytes = sz,
+                    isExactSize = sz != null,
+                    directVideoUrl = sdUrl,
+                    expectedVideoBytes = sz ?: 0L,
+                    httpHeaders = dlHeaders
+                )
+            }
+
+            MediaAnalysisResult(
+                url = rawUrl,
+                siteId = siteModule.id,
+                title = title.take(110),
+                uploader = "Facebook",
+                durationSeconds = null,
+                thumbnailUrl = thumb,
+                isPlaylist = false,
+                isDirectStream = false,
+                videoOptions = options,
+                audioOptions = defaultAudioList(directAudioUrl = hdUrl ?: sdUrl)
+            )
+        }.onFailure {
+            Log.w(TAG, "Fast Facebook failed: ${it.message}")
+        }.getOrNull()
+    }
+
+    // =========================================================================
+    // 5. INSTAGRAM INSTANT EXTRACTOR (< 1.5s Embed/Reel Direct Parser)
+    // =========================================================================
+    fun analyzeInstagramFast(
+        rawUrl: String,
+        siteModule: SiteModule,
+        cookieHeader: String? = null
+    ): MediaAnalysisResult? {
+        val code = Regex("instagram\\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", RegexOption.IGNORE_CASE)
+            .find(rawUrl)?.groupValues?.getOrNull(1) ?: return null
+
+        return runCatching {
+            val headers = linkedMapOf(
+                "User-Agent" to DESKTOP_UA,
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            )
+            if (!cookieHeader.isNullOrBlank()) headers["Cookie"] = cookieHeader
+
+            val html = getText("https://www.instagram.com/p/$code/embed/captioned/", headers, maxBytes = 900_000)
+                ?: return@runCatching null
+
+            fun unescapeIg(s: String): String = s
+                .replace("\\/", "/")
+                .replace("\\u0026", "&")
+                .replace("&amp;", "&")
+                .trim()
+
+            val videoUrl = listOf(
+                Regex("\"video_url\"\\s*:\\s*\"([^\"]+)\""),
+                Regex("\"contentUrl\"\\s*:\\s*\"([^\"]+\\.mp4[^\"]*)\""),
+                Regex("<video[^>]+src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            ).firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) }
+                ?.let(::unescapeIg)?.takeIf { it.startsWith("http") }
+                ?: return@runCatching null
+
+            val thumb = Regex("\"display_url\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+                ?.let(::unescapeIg)
+                ?: Regex("class=\"EmbeddedMediaImage\"[^>]+src=\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+                    ?.replace("&amp;", "&")
+
+            val author = Regex("\"username\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+                ?.let { "@$it" } ?: "Instagram"
+            val title = Regex("class=\"Caption\"[^>]*>.*?<br\\s*/?>\\s*([^<]{3,120})", RegexOption.DOT_MATCHES_ALL)
+                .find(html)?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null }
+                ?: "Instagram Reel ($code)"
+
+            val sz = headContentLength(videoUrl)
+            val dlHeaders = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.instagram.com/")
+
+            val opt = VideoFormatOption(
+                formatId = "ig_hd",
+                label = "HD MP4 (Original)",
+                height = 1080,
+                fps = null,
+                vcodec = "h264",
+                acodec = "aac",
+                ext = "mp4",
+                fileSizeBytes = sz,
+                isAudioOnly = false,
+                hasEmbeddedAudio = true,
+                outputFormat = OutputFormat.MP4,
+                formatSelector = "best",
+                estimatedTotalBytes = sz,
+                isExactSize = sz != null,
+                directVideoUrl = videoUrl,
+                expectedVideoBytes = sz ?: 0L,
+                httpHeaders = dlHeaders
+            )
+
+            MediaAnalysisResult(
+                url = rawUrl,
+                siteId = siteModule.id,
+                title = title,
+                uploader = author,
+                durationSeconds = null,
+                thumbnailUrl = thumb,
+                isPlaylist = false,
+                isDirectStream = false,
+                videoOptions = listOf(opt),
+                audioOptions = defaultAudioList(directAudioUrl = videoUrl)
+            )
+        }.onFailure {
+            Log.w(TAG, "Fast Instagram failed: ${it.message}")
+        }.getOrNull()
+    }
+
     private fun parseInnerTubePlayer(
         responseText: String,
         rawUrl: String,
@@ -140,7 +679,6 @@ object FastNativeExtractor {
         val codecPref = siteSettings.effectiveCodec()
         val headers = mapOf("User-Agent" to clientUa)
 
-        // Collect all audio streams & detect multi-language tracks, ALWAYS preferring original audio by default
         val audioStreams = combined.filter { obj ->
             val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
             mime.startsWith("audio/") && obj["url"]?.jsonPrimitive?.contentOrNull != null
@@ -174,7 +712,6 @@ object FastNativeExtractor {
         }
         val audioTracks = audioTracksByLang.values.sortedByDescending { it.isOriginal }
 
-        // Default best audio MUST be the ORIGINAL video language (never auto-dubbed)
         val bestAudio = audioStreams.maxByOrNull { obj ->
             val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
             val bitrate = (obj["bitrate"]?.jsonPrimitive?.longOrNull ?: 0L).coerceAtMost(192_000L)
@@ -319,6 +856,7 @@ object FastNativeExtractor {
                 isExactSize = false,
                 directVideoUrl = null,
                 directAudioUrl = bestAudioUrl,
+                expectedAudioBytes = bestAudioBytes ?: 0L,
                 httpHeaders = headers
             )
         )
@@ -412,7 +950,7 @@ object FastNativeExtractor {
             val body = postJson(
                 "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
                 payload,
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                DESKTOP_UA
             ) ?: return@runCatching null
 
             val root = json.parseToJsonElement(body)
@@ -614,6 +1152,8 @@ object FastNativeExtractor {
             isExactSize = contentLength != null && contentLength > 0L,
             directVideoUrl = if (isAudio) null else rawUrl,
             directAudioUrl = if (isAudio) rawUrl else null,
+            expectedVideoBytes = if (isAudio) 0L else (contentLength ?: 0L),
+            expectedAudioBytes = if (isAudio) (contentLength ?: 0L) else 0L,
             httpHeaders = headers
         )
         return MediaAnalysisResult(
@@ -626,11 +1166,11 @@ object FastNativeExtractor {
             isDirectStream = true,
             refererUrl = refererUrl,
             videoOptions = if (isAudio) emptyList() else listOf(opt),
-            audioOptions = defaultAudioList()
+            audioOptions = defaultAudioList(directAudioUrl = rawUrl)
         )
     }
 
-    private fun defaultAudioList(): List<VideoFormatOption> = listOf(
+    private fun defaultAudioList(directAudioUrl: String? = null): List<VideoFormatOption> = listOf(
         VideoFormatOption(
             formatId = "audio_m4a",
             label = "M4A • Original Audio",
@@ -644,7 +1184,8 @@ object FastNativeExtractor {
             hasEmbeddedAudio = true,
             outputFormat = OutputFormat.M4A,
             formatSelector = "bestaudio[ext=m4a][protocol^=https]/bestaudio/best",
-            estimatedTotalBytes = null
+            estimatedTotalBytes = null,
+            directAudioUrl = directAudioUrl
         ),
         VideoFormatOption(
             formatId = "audio_mp3",
@@ -659,7 +1200,8 @@ object FastNativeExtractor {
             hasEmbeddedAudio = true,
             outputFormat = OutputFormat.MP3,
             formatSelector = "bestaudio[protocol^=https]/bestaudio/best",
-            estimatedTotalBytes = null
+            estimatedTotalBytes = null,
+            directAudioUrl = directAudioUrl
         )
     )
 
@@ -682,52 +1224,55 @@ object FastNativeExtractor {
     }
 
     private fun postJson(endpoint: String, jsonBody: String, userAgent: String): String? {
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 6_000
-            readTimeout = 6_000
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("User-Agent", userAgent)
-        }
-        return try {
-            conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return null
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            conn.disconnect()
+        val req = Request.Builder()
+            .url(endpoint)
+            .header("User-Agent", userAgent)
+            .header("Accept", "application/json")
+            .post(jsonBody.toRequestBody(jsonMediaType))
+            .build()
+        return sharedHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) null else resp.body?.string()
         }
     }
 
-    private fun getText(endpoint: String): String? {
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 6_000
-            readTimeout = 6_000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+    private fun getText(
+        endpoint: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        maxBytes: Int = 2_000_000
+    ): String? {
+        val builder = Request.Builder()
+            .url(endpoint)
+            .header("User-Agent", extraHeaders["User-Agent"] ?: MOBILE_UA)
+        extraHeaders.forEach { (k, v) ->
+            if (!k.equals("User-Agent", true) && v.isNotBlank()) builder.header(k, v)
         }
-        return try {
-            if (conn.responseCode !in 200..299) return null
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            conn.disconnect()
+        return sharedHttpClient.newCall(builder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body ?: return null
+            body.byteStream().use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (total < maxBytes) {
+                    val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    total += read
+                }
+                out.toString("UTF-8")
+            }
         }
     }
 
     private fun headContentLength(rawUrl: String, refererUrl: String? = null): Long? {
         return runCatching {
-            val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "HEAD"
-                instanceFollowRedirects = true
-                connectTimeout = 5_000
-                readTimeout = 5_000
-                setRequestProperty("User-Agent", "Mozilla/5.0")
-                if (!refererUrl.isNullOrBlank()) setRequestProperty("Referer", refererUrl)
-            }
-            try {
-                conn.contentLengthLong.takeIf { it > 0L }
-            } finally {
-                conn.disconnect()
+            val builder = Request.Builder()
+                .url(rawUrl)
+                .head()
+                .header("User-Agent", MOBILE_UA)
+            if (!refererUrl.isNullOrBlank()) builder.header("Referer", refererUrl)
+            sharedHttpClient.newCall(builder.build()).execute().use { resp ->
+                resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
             }
         }.getOrNull()
     }

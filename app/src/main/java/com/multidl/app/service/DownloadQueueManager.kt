@@ -348,6 +348,7 @@ class DownloadQueueManager(
                                 downloadedBytes = if (prog.downloadedBytes > 0L) prog.downloadedBytes else current.downloadedBytes,
                                 totalBytes = if (prog.totalBytes > 0L) prog.totalBytes else current.totalBytes,
                                 speedText = prog.speedText,
+                                statusDetail = prog.statusDetail,
                                 etaSeconds = prog.etaSeconds
                             )
                         }

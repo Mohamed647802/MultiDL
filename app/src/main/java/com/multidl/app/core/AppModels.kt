@@ -77,8 +77,30 @@ data class SiteSettings(
 data class BrowserTabState(
     val id: String,
     val url: String = "https://www.google.com",
-    val title: String = "Google"
+    val title: String = "Google",
+    val isIncognito: Boolean = false
 )
+
+@Serializable
+data class BrowserHistoryEntry(
+    val url: String,
+    val title: String,
+    val visitedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Serializable
+enum class BrowserSearchEngine(val label: String, val queryUrlPrefix: String) {
+    GOOGLE("Google", "https://www.google.com/search?q="),
+    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q="),
+    BING("Bing", "https://www.bing.com/search?q="),
+    YOUTUBE("YouTube", "https://m.youtube.com/results?search_query=")
+}
+
+@Serializable
+enum class SettingsLayoutMode {
+    ACCORDION,
+    TABS
+}
 
 @Serializable
 data class BrowserBookmark(
@@ -95,6 +117,15 @@ data class BrowserPreferences(
     val desktopMode: Boolean = false,
     val adBlockEnabled: Boolean = true,
     val popupBlockEnabled: Boolean = true,
+    val autoHideBarsOnScroll: Boolean = true,
+    val saveHistoryEnabled: Boolean = true,
+    val history: List<BrowserHistoryEntry> = emptyList(),
+    val searchEngine: BrowserSearchEngine = BrowserSearchEngine.GOOGLE,
+    val forceDarkWebpages: Boolean = false,
+    val textZoomPercent: Int = 100,
+    val homepageUrl: String = "https://www.google.com",
+    val adBlockWhitelist: List<String> = emptyList(),
+    val dataSaverBlockImages: Boolean = false,
     val bookmarks: List<BrowserBookmark> = listOf(
         BrowserBookmark("YouTube", "https://m.youtube.com"),
         BrowserBookmark("TikTok", "https://www.tiktok.com"),
@@ -109,6 +140,7 @@ data class PlayerSettings(
     val forceLtrPlayerLayout: Boolean = true,
     val defaultPlaybackSpeed: Float = 1.0f,
     val longPressSpeedEnabled: Boolean = true,
+    val longPressAnywhereOnScreen: Boolean = true,
     val longPressSpeed: Float = 2.0f,
     val seekStepSeconds: Int = 10,
     val doubleTapSeekEnabled: Boolean = true,
@@ -123,7 +155,18 @@ data class PlayerSettings(
     val rememberPlaybackPosition: Boolean = true,
     val autoPlayNext: Boolean = true,
     val backgroundAudioPlayback: Boolean = false,
-    val defaultAudioBoostPercent: Int = 100
+    val defaultAudioBoostPercent: Int = 100,
+    val pinchToZoomEnabled: Boolean = true,
+    val subtitleFontSizeSp: Int = 18,
+    val showSnapshotButton: Boolean = true
+)
+
+@Serializable
+data class MultiDlBackupBundle(
+    val version: Int = 1,
+    val exportedAtMillis: Long = System.currentTimeMillis(),
+    val settings: GlobalSettings = GlobalSettings(),
+    val browserPrefs: BrowserPreferences = BrowserPreferences()
 )
 
 @Serializable
@@ -142,6 +185,9 @@ data class GlobalSettings(
     val useBrowserCookies: Boolean = true,
     val enableAudioLanguageSelection: Boolean = false,
     val ytDlpVersion: String = "2026.12.12 (bundled)",
+    val settingsLayoutMode: SettingsLayoutMode = SettingsLayoutMode.ACCORDION,
+    val prewarmEngineOnLaunch: Boolean = true,
+    val fastNativeExtractorsEnabled: Boolean = true,
     val playerSettings: PlayerSettings = PlayerSettings(),
     val perSiteSettings: Map<SiteId, SiteSettings> = emptyMap()
 ) {
@@ -241,6 +287,7 @@ data class DownloadTask(
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val speedText: String = "",
+    val statusDetail: String = "",
     val etaSeconds: Long = -1L,
     val outputFileUri: String? = null,
     val outputFilePath: String? = null,
